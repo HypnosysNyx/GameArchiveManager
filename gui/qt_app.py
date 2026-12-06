@@ -55,7 +55,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "dark": "深色",
         "input_title": "资源输入",
         "drop_title": "拖拽压缩包、伪装 MP4 或文件夹到这里",
-        "drop_hint": "支持 ZIP · RAR · 7Z · LZ4 · 分卷 · 伪装视频/图片内嵌压缩包",
+        "drop_hint": "ZIP · RAR · 7Z · LZ4 · 分卷 · 内嵌媒体包",
         "path_placeholder": "或粘贴本地路径 / 点击下方按钮选择…",
         "browse_archive": "选择压缩包",
         "browse_folder": "选择文件夹",
@@ -177,31 +177,39 @@ class DropZoneWidget(QFrame):
         self.setObjectName("DropZone")
         self.setAcceptDrops(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setMinimumHeight(96)
+        self.setMinimumHeight(112)
         self.setMinimumWidth(0)
-        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.setProperty("dragActive", False)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setContentsMargins(12, 10, 12, 10)
         layout.setSpacing(4)
         layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
         self.icon_label = QLabel("📦")
         self.icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.icon_label.setStyleSheet("font-size: 24px;")
+        self.icon_label.setStyleSheet("font-size: 22px;")
         layout.addWidget(self.icon_label)
 
         self.title_label = QLabel()
         self.title_label.setObjectName("DropTitle")
         self.title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.title_label.setWordWrap(True)
+        self.title_label.setMinimumWidth(0)
+        self.title_label.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum
+        )
         layout.addWidget(self.title_label)
 
         self.hint_label = QLabel()
         self.hint_label.setObjectName("DropHint")
         self.hint_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.hint_label.setWordWrap(True)
+        self.hint_label.setMinimumWidth(0)
+        self.hint_label.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum
+        )
         layout.addWidget(self.hint_label)
 
     def _set_drag_active(self, active: bool) -> None:
@@ -326,8 +334,8 @@ class GameArchiveMainWindow(QMainWindow):
         self.bridge.crashed.connect(self._on_task_crashed)
 
         self.setWindowTitle("GameArchiveManager")
-        self.resize(760, 480)
-        self.setMinimumSize(520, 380)
+        self.resize(780, 520)
+        self.setMinimumSize(640, 460)
 
         self._build_ui()
         self.apply_theme()
@@ -419,7 +427,7 @@ class GameArchiveMainWindow(QMainWindow):
         self.drop_zone = DropZoneWidget()
         self.drop_zone.pathDropped.connect(self.set_selected_path)
         self.drop_zone.clicked.connect(self.browse_archive)
-        left_layout.addWidget(self.drop_zone)
+        left_layout.addWidget(self.drop_zone, 1)
 
         path_row = QHBoxLayout()
         path_row.setSpacing(6)
@@ -468,8 +476,6 @@ class GameArchiveMainWindow(QMainWindow):
         browse_row.addWidget(self.browse_archive_btn, 1)
         browse_row.addWidget(self.browse_folder_btn, 1)
         left_layout.addLayout(browse_row)
-
-        left_layout.addStretch(1)
 
         self.action_btn = QPushButton()
         self.action_btn.setObjectName("PrimaryButton")
