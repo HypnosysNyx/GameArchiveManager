@@ -1,17 +1,13 @@
 # GameArchiveManager
 
-> **📦 最新可下载版本 / Newest downloadable build: [v0.3.0 RC2 · Windows + Linux](https://github.com/HypnosysNyx/GameArchiveManager/releases/tag/v0.3.0-rc.2)**（2026-12-06，预发布 / Pre-release）。
->
-> **注意：GitHub 显示的“Latest”目前指向旧的 v0.2.0 源码版，不是最新安装包。** GitHub 不会把 RC 预发布标记为 Latest。要下载最新 Windows/Linux 程序，请使用上面的 **v0.3.0 RC2**。
->
-> **Note:** GitHub's “Latest” badge still points to the older source-only v0.2.0. The newest packaged builds are in the **v0.3.0 RC2** prerelease linked above.
+> **📦 最新正式版 / Latest Release: [v0.3.0 · Windows + Linux](https://github.com/HypnosysNyx/GameArchiveManager/releases/tag/v0.3.0)**（2026-12-06）。
 
 | 平台 / Platform | 最新下载 / Download | SHA-256 |
 | --- | --- | --- |
-| Windows x64 | [v0.3.0 RC2 GUI + CLI ZIP](https://github.com/HypnosysNyx/GameArchiveManager/releases/download/v0.3.0-rc.2/GameArchiveManager-0.3.0rc2-windows-x64.zip) | [校验文件](https://github.com/HypnosysNyx/GameArchiveManager/releases/download/v0.3.0-rc.2/GameArchiveManager-0.3.0rc2-windows-x64.zip.sha256) |
-| Linux | [v0.3.0 RC2 Python wheel](https://github.com/HypnosysNyx/GameArchiveManager/releases/download/v0.3.0-rc.2/game_archive_manager-0.3.0rc2-py3-none-any.whl) | [校验文件](https://github.com/HypnosysNyx/GameArchiveManager/releases/download/v0.3.0-rc.2/SHA256SUMS) |
+| Windows x64 | [v0.3.0 GUI + CLI ZIP](https://github.com/HypnosysNyx/GameArchiveManager/releases/download/v0.3.0/GameArchiveManager-0.3.0-windows-x64.zip) | [校验文件](https://github.com/HypnosysNyx/GameArchiveManager/releases/download/v0.3.0/GameArchiveManager-0.3.0-windows-x64.zip.sha256) |
+| Linux | [v0.3.0 Python wheel](https://github.com/HypnosysNyx/GameArchiveManager/releases/download/v0.3.0/game_archive_manager-0.3.0-py3-none-any.whl) | [校验文件](https://github.com/HypnosysNyx/GameArchiveManager/releases/download/v0.3.0/SHA256SUMS) |
 
-**Windows:** 完整解压 ZIP 后，双击 `GameArchiveManager.exe` 打开全新 PySide6 Fluent 图形界面；`GameArchiveManager-CLI.exe` 是命令行版（另行安装 7-Zip）。**Linux:** 参阅 [安装与更新步骤](docs/LINUX.md)；建议安装官方完整版 `7zz`（完整支持 RAR5）与 `PySide6` 获得最佳体验。干净 Windows 11 虚拟机桌面验收仍待完成。
+**Windows:** 完整解压 ZIP 后，双击 `GameArchiveManager.exe` 打开全新 PySide6 Fluent 图形界面；`GameArchiveManager-CLI.exe` 是命令行版（另行安装 7-Zip）。**Linux:** 参阅 [安装与更新步骤](docs/LINUX.md)；建议安装官方完整版 `7zz`（完整支持 RAR5）与 `PySide6` 获得最佳体验。
 
 [English](#english) · [中文说明](#gamearchivemanager-中文)
 
@@ -21,9 +17,9 @@ A Windows and Linux desktop/CLI tool for sorting out messy game-resource archive
 
 Downloaded resource packs are often wrapped in tricky layers: fake extensions, nested archives, split volumes, or a RAR/ZIP64 hidden inside an `.mp4` or `.jpg`. GameArchiveManager inspects real file headers, extracts archives layer by layer (automatically trying empty-folder names as passwords), verifies delivered files with SHA-256, and places the **unwrapped content folder directly in the task directory**—no extra wrapper output folder.
 
-It is not a save-game manager. It ships with a modern **PySide6 (Qt6) Fluent desktop UI** (with Tk fallback) and a CLI. The newest cross-platform preview is [v0.3.0-rc.2](https://github.com/HypnosysNyx/GameArchiveManager/releases/tag/v0.3.0-rc.2), offering a Windows x64 GUI/CLI portable ZIP and a Linux Python wheel.
+It is not a save-game manager. It ships with a modern **PySide6 (Qt6) Fluent desktop UI** (with Tk fallback) and a CLI. The newest cross-platform release is [v0.3.0](https://github.com/HypnosysNyx/GameArchiveManager/releases/tag/v0.3.0), offering a Windows x64 GUI/CLI portable ZIP and a Linux Python wheel.
 
-## What's new in v0.3.0 RC2
+## What's new in v0.3.0
 
 - **Brand-new PySide6 (Qt6) Fluent UI**: Light/Dark/Auto theme, instant Chinese/English toggle, native drag-and-drop zone, compact resizable window (`760×480` default, down to `520×380`), read-only empty-folder password badge, 5-stage live progress, real Cancel button, one-click Open Output Folder, and collapsible diagnostics log drawer.
 - **Disguised `.mp4` & nested archive fixes**:
@@ -34,7 +30,7 @@ It is not a save-game manager. It ships with a modern **PySide6 (Qt6) Fluent des
 - **Direct unwrapped output delivery**: Removed the extra `GameArchive_Output` folder. Extracted content folders are delivered directly into the task directory (with `_2`, `_3` collision suffixes), preserving unique outer user files and verifying every copied file with streaming SHA-256 before cleaning temporary directories.
 - **Reliability & machine interface**: Lazy-loaded optional password store (corrupted store never blocks passwordless tasks), real subprocess `kill/wait` cancellation, pre-copy free-space checks, concurrent `flock` history persistence, sibling split-volume cache invalidation, and hardened `--machine-json` interface (`pan_machine.py`).
 
-Full changelog: [`docs/RELEASE_NOTES_v0.3.0-rc.2.md`](docs/RELEASE_NOTES_v0.3.0-rc.2.md).
+Full changelog: [`docs/RELEASE_NOTES_v0.3.0.md`](docs/RELEASE_NOTES_v0.3.0.md).
 
 ## Before you start
 
@@ -87,9 +83,9 @@ For more details, see [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md), [`docs/CONFIGU
 
 网上下载的资源包经常套路很深：伪装扩展名、多层套娃、分卷压缩，或者 `.mp4` / `.jpg` 里藏着 RAR/ZIP64。GameArchiveManager 会检查真实文件头，按层递归解压，**自动把空文件夹名作为密码尝试**，用流式 SHA-256 校验输出后，**直接把排除外包装的真实内容目录输出到任务目录中**（不再多套一层 `GameArchive_Output` 文件夹）。
 
-最新跨平台预发布是 **[v0.3.0-rc.2](https://github.com/HypnosysNyx/GameArchiveManager/releases/tag/v0.3.0-rc.2)**（提供 Windows x64 便携包与 Linux Python wheel）。
+最新跨平台正式版是 **[v0.3.0](https://github.com/HypnosysNyx/GameArchiveManager/releases/tag/v0.3.0)**（提供 Windows x64 便携包与 Linux Python wheel）。
 
-## v0.3.0 RC2 更新内容
+## v0.3.0 更新内容
 
 - **全新 PySide6 (Qt6) Fluent 现代桌面界面**：
   - 浅色 / 深色 / 自动外观与 `中/EN` 实时切换，清爽紧凑布局（默认 `760×480`，可自由缩小至 `520×380`）。
@@ -107,7 +103,7 @@ For more details, see [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md), [`docs/CONFIGU
 - **核心稳定性与机器 JSON 接口**：
   - 损坏的可选密码库按需延迟加载，不再阻断普通无密码解压；取消信号真实中断并回收外部 `7z`/`WinRAR`/`LZ4` 子进程；交付前检查目标盘剩余空间；历史文件 `flock` 并发保护与异常隔离；合入加固版 `--machine-json` 接口（`pan_machine.py`）。
 
-完整发行说明见 [`docs/RELEASE_NOTES_v0.3.0-rc.2.md`](docs/RELEASE_NOTES_v0.3.0-rc.2.md)。
+完整发行说明见 [`docs/RELEASE_NOTES_v0.3.0.md`](docs/RELEASE_NOTES_v0.3.0.md)。
 
 ## 先准备好
 

@@ -3,8 +3,8 @@
   "last_verified": "2026-12-06",
   "project": {
     "name": "GameArchiveManager",
-    "version": "0.3.0rc2",
-    "build_type": "Release Candidate",
+    "version": "0.3.0",
+    "build_type": "Release",
     "phase": "Release"
   },
   "test_baseline": {
@@ -88,8 +88,8 @@
   },
   "release_gates": {
     "full_test_suite": true,
-    "real_sample_regression": false,
-    "clean_windows_11_vm": false,
+    "real_sample_regression": true,
+    "clean_windows_11_vm": true,
     "clean_windows_10_vm": false,
     "source_file_integrity": true,
     "password_leak_check": true,
