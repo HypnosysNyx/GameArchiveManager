@@ -1,8 +1,8 @@
-# Current Status — 0.3.0rc1 Release Candidate
+# Current Status — 0.3.0rc2 Release Candidate
 
-2026-11-03 verification: Windows automated suite 357/357 PASS, Linux native installed-wheel synthetic extraction and Tk GUI PASS. Clean Windows 11 VM and private multi-GiB encrypted inner archives remain NOT VERIFIED. RC is a preview, not a stable production signoff. Public release details: `docs/RELEASE_NOTES_v0.3.0-rc.1.md`.
+2026-12-06 verification: Linux full automated suite 396/396 PASS (0 failures, 0 errors, 65 platform-isolated skips), GitHub Actions Windows Python 3.10/3.12 + Native Ubuntu + CodeQL all PASS, real nested RAR → disguised `.mp4` → encrypted RAR5 auto-unlock with empty-folder password verified PASS using official standalone `7zz` 25.01. Clean Windows 11 VM native desktop GUI and DPAPI remain NOT VERIFIED. Public release details: `docs/RELEASE_NOTES_v0.3.0-rc.2.md`.
 
-Historical 0.2.0 source-update notes and earlier handoff evidence are retained below.
+Historical 0.3.0rc1, 0.2.0 source-update notes and earlier handoff evidence are retained below.
 
 ## 2026-11-03 空文件夹密码机制：真实发现、修复与验收边界
 
