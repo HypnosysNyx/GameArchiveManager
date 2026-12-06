@@ -2,6 +2,7 @@
 
 import json
 import subprocess
+import sys
 import tempfile
 import unittest
 import warnings
@@ -442,7 +443,7 @@ class GameArchiveIntegrationTests(unittest.TestCase):
                 "MAX_EMBEDDED_CANDIDATES",
             )
 
-    def test_task_analyzer_excludes_existing_final_output(self) -> None:
+    def test_task_analyzer_excludes_legacy_final_output_directory(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             source_archive = root / "game.zip"
@@ -843,7 +844,7 @@ class GameArchiveIntegrationTests(unittest.TestCase):
                 skipped_count=0,
                 password_attempt_count=0,
                 execution_time=0.1,
-                output_paths=[Path(task_path) / "GameArchive_Output"],
+                output_paths=[Path(task_path) / "game"],
                 summary="success",
             )
             for task_path in task_paths
@@ -940,7 +941,7 @@ class GameArchiveIntegrationTests(unittest.TestCase):
                 skipped_count=0,
                 password_attempt_count=0,
                 execution_time=0.1,
-                output_paths=[task_paths[0] / "GameArchive_Output"],
+                output_paths=[task_paths[0] / "game"],
                 summary="success",
             ),
             TaskReport(
@@ -970,7 +971,7 @@ class GameArchiveIntegrationTests(unittest.TestCase):
         self.assertEqual(batch_report.skipped_count, 1)
         self.assertEqual(
             batch_report.output_paths,
-            [task_paths[0] / "GameArchive_Output"],
+            [task_paths[0] / "game"],
         )
 
     def test_application_service_emits_multi_task_progress(self) -> None:
@@ -1217,6 +1218,7 @@ class GameArchiveIntegrationTests(unittest.TestCase):
             self.assertFalse(status.verified)
             self.assertEqual(status.version, "")
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows-only .exe tool verification")
     def test_tool_manager_verifies_valid_tool_path(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
@@ -1236,6 +1238,7 @@ class GameArchiveIntegrationTests(unittest.TestCase):
             self.assertTrue(status.verified)
             self.assertEqual(status.version, "1.9.4")
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows-only project discovery of lz4.exe")
     def test_tool_manager_discovers_project_lz4(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
@@ -1260,6 +1263,7 @@ class GameArchiveIntegrationTests(unittest.TestCase):
             self.assertTrue(status.verified)
             self.assertEqual(status.version, "1.10.0")
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows-only child-directory discovery of lz4.exe")
     def test_tool_manager_discovers_lz4_in_project_child_directory(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
@@ -1286,6 +1290,7 @@ class GameArchiveIntegrationTests(unittest.TestCase):
             self.assertTrue(status.verified)
             self.assertEqual(status.version, "1.10.0")
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows-only configured lz4.exe priority")
     def test_configured_tool_path_has_priority_over_project_discovery(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
@@ -1315,6 +1320,7 @@ class GameArchiveIntegrationTests(unittest.TestCase):
             self.assertNotEqual(status.path, project_tool.resolve())
             self.assertTrue(status.verified)
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows-only PATH discovery of lz4.exe")
     def test_tool_manager_discovers_lz4_from_path(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
@@ -1354,6 +1360,7 @@ class GameArchiveIntegrationTests(unittest.TestCase):
             self.assertTrue(status.available)
             self.assertTrue(status.verified)
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows-only startup statuses for .exe tools")
     def test_startup_info_displays_all_tool_statuses(self) -> None:
         import main as main_module
 
@@ -1397,6 +1404,7 @@ class GameArchiveIntegrationTests(unittest.TestCase):
             self.assertEqual(output.count("版本: 1.2.3"), 3)
             self.assertEqual(output.count("状态: 可用"), 3)
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows-only configured .exe tools, including WinRAR")
     def test_application_service_applies_configured_tool_paths(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
@@ -1980,6 +1988,7 @@ class GameArchiveIntegrationTests(unittest.TestCase):
             self.assertIs(result.status, ExtractionStatus.TOOL_NOT_FOUND)
             self.assertIs(result.tool_used, ToolName.LZ4)
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows-only configured lz4.exe extraction")
     def test_settings_lz4_path_reaches_dispatcher_and_extractor(self) -> None:
         """Settings 路径应由共享 ToolManager 验证并用于真实 Adapter 调用。"""
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -2674,7 +2683,7 @@ class GameArchiveIntegrationTests(unittest.TestCase):
         self.assertIn("SEVEN_ZIP", output)
         self.assertIn("Data Error: archive is corrupt", output)
 
-    def test_output_organizer_keeps_only_clean_leaf_results(self) -> None:
+    def test_output_organizer_leaves_ambiguous_outputs_in_place(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             task_root = Path(temp_dir) / "game"
             task_root.mkdir()
@@ -2701,14 +2710,11 @@ class GameArchiveIntegrationTests(unittest.TestCase):
                 [intermediate, final_nested, password_result, temporary],
             )
 
-            final_root = task_root.resolve() / "GameArchive_Output"
             # Two unrelated low-confidence outputs cannot be resolved safely.
             self.assertEqual(final_paths, [])
-            self.assertFalse(final_root.exists())
-            self.assertFalse(
-                any("password_attempt" in path.name for path in final_paths)
+            self.assertEqual(
+                set(task_root.iterdir()), {intermediate, password_result, temporary}
             )
-            self.assertFalse((final_root / temporary.name).exists())
             self.assertTrue(intermediate.exists())
             self.assertTrue(password_result.exists())
             self.assertTrue(temporary.exists())
@@ -2761,12 +2767,9 @@ class GameArchiveIntegrationTests(unittest.TestCase):
 
             report = service.execute_task(task_root)
 
-            final_output = (
-                task_root.resolve()
-                / "GameArchive_Output"
-                / "game"
-            )
+            final_output = task_root.resolve() / "game"
             self.assertEqual(report.output_paths, [final_output])
+            self.assertFalse((task_root / "GameArchive_Output").exists())
             self.assertEqual(
                 (final_output / "payload.txt").read_text(encoding="utf-8"),
                 "single output",
@@ -2837,7 +2840,7 @@ class GameArchiveIntegrationTests(unittest.TestCase):
 
             report = service.execute_task(task_root)
 
-            final_root = task_root.resolve() / "GameArchive_Output"
+            final_root = task_root.resolve()
             self.assertEqual(
                 report.output_paths,
                 [
@@ -2859,6 +2862,7 @@ class GameArchiveIntegrationTests(unittest.TestCase):
             )
             self.assertEqual(archives[0].read_bytes(), b"archive-one")
             self.assertEqual(archives[1].read_bytes(), b"archive-two")
+            self.assertFalse((task_root / "GameArchive_Output").exists())
 
 
 class FullWorkflowTest(unittest.TestCase):

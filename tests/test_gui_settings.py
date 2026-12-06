@@ -1,9 +1,17 @@
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 from gui.settings_panel import load_form_values, save_form_values
+
+try:
+    import tkinter as tk
+except ImportError:
+    HAS_TKINTER = False
+else:
+    HAS_TKINTER = True
 
 
 class SettingsPanelTests(unittest.TestCase):
@@ -32,8 +40,8 @@ class SettingsPanelTests(unittest.TestCase):
                     self.assertEqual(expected, values["max_archive_size_mb"])
                     self.assertEqual(state, status)
 
+    @unittest.skipUnless(HAS_TKINTER, "Legacy settings GUI requires tkinter")
     def test_active_config_source_and_effective_limit_are_visible(self):
-        import tkinter as tk
         from unittest.mock import Mock, patch
         from gui import settings_panel, theme
 
@@ -69,8 +77,8 @@ class SettingsPanelTests(unittest.TestCase):
             finally:
                 root.destroy()
 
+    @unittest.skipUnless(HAS_TKINTER, "Legacy settings GUI requires tkinter")
     def test_config_fallback_warning_is_visible(self):
-        import tkinter as tk
         import warnings
         from unittest.mock import Mock, patch
         from gui import settings_panel, theme
@@ -131,8 +139,9 @@ class SettingsPanelTests(unittest.TestCase):
             self.assertTrue(saved["ignore_pc"])
             self.assertEqual("en", saved["ui_language"])
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows-only DPAPI password fixture")
+    @unittest.skipUnless(HAS_TKINTER, "Legacy settings GUI requires tkinter")
     def test_passwords_are_not_rendered_or_rewritten_by_settings_save(self):
-        import tkinter as tk
         from unittest.mock import patch
 
         from gui import settings_panel, theme

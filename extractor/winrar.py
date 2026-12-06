@@ -3,11 +3,13 @@
 import os
 import subprocess
 from pathlib import Path
+from typing import Callable
 
 from config.settings import Settings
 from cleanup.runtime_tracker import register_created_directory
 from execution.models import ExtractionPlan
 from extractor.extractor_models import ExtractionResult, ExtractionStatus
+from extractor.seven_zip import CancelledExtraction, run_extraction_command
 from tools.models import ToolName
 from tools.tool_manager import ToolManager
 
@@ -39,11 +41,14 @@ class WinRarExtractor:
                 self.tool_manager.set_tool_path(ToolName.WINRAR, configured_path)
 
     def extract(
-        self, plan: ExtractionPlan, password: str | None = None
+        self, plan: ExtractionPlan, password: str | None = None,
+        cancelled: Callable[[], bool] | None = None,
     ) -> ExtractionResult:
         """执行 RAR 解压计划，保持原压缩包和已有输出目录不变。"""
         archive = plan.archive_path.expanduser().resolve()
         output = plan.output_path.expanduser().resolve() if plan.output_path else None
+        if cancelled is not None and cancelled():
+            return CancelledExtraction(output_path=output, tool_used=ToolName.WINRAR)
 
         # WinRAR 的 -p密码 形式会把明文暴露在进程命令行中，本适配器不使用它。
         if password is not None:
@@ -90,14 +95,10 @@ class WinRarExtractor:
                 str(archive),
                 destination,
             ]
-            completed = subprocess.run(
+            completed = run_extraction_command(
                 command,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                errors="replace",
-                check=False,
                 timeout=self.process_timeout_seconds,
+                cancelled=cancelled,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
         except subprocess.TimeoutExpired:
@@ -128,6 +129,8 @@ class WinRarExtractor:
                 status=ExtractionStatus.FAILED,
             )
 
+        if completed is None:
+            return CancelledExtraction(output_path=output, tool_used=ToolName.WINRAR)
         if completed.returncode == 0:
             return ExtractionResult(
                 success=True,

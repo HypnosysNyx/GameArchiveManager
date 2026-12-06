@@ -1,10 +1,17 @@
 """使用 JSON 文件保存和读取任务历史。"""
 
 import json
+import os
 import re
 import shutil
+import tempfile
 from datetime import datetime
 from pathlib import Path
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
 
 from history.models import TaskHistoryRecord
 from cleanup.models import ResidualInternalDirectory
@@ -41,11 +48,9 @@ class HistoryStorage:
 
     def __init__(self, history_file: str | Path | None = None) -> None:
         self.history_file = Path(history_file or self.DEFAULT_FILE).expanduser()
-        self._last_read_encoding = "utf-8"
 
     def save(self, record: TaskHistoryRecord) -> None:
         """新增或按 task_id 更新一条历史记录。"""
-        records = self.read_all()
         safe_record = TaskHistoryRecord(
             task_id=record.task_id,
             task_path=record.task_path,
@@ -79,29 +84,45 @@ class HistoryStorage:
             container_role_decisions=record.container_role_decisions.copy(),
         )
 
-        for index, existing in enumerate(records):
-            if existing.task_id == safe_record.task_id:
-                records[index] = safe_record
-                break
-        else:
-            records.append(safe_record)
-
-        self._write_all(records)
+        self.history_file.parent.mkdir(parents=True, exist_ok=True)
+        # Lock a stable sidecar because os.replace changes the JSON file's inode.
+        lock_file = self.history_file.with_name(self.history_file.name + ".lock")
+        with lock_file.open("a+b") as lock:
+            if os.name == "nt":
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+            else:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            try:
+                records, encoding = self._read_all_with_encoding()
+                for index, existing in enumerate(records):
+                    if existing.task_id == safe_record.task_id:
+                        records[index] = safe_record
+                        break
+                else:
+                    records.append(safe_record)
+                self._write_all(records, encoding)
+            finally:
+                if os.name == "nt":
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
 
     def read_all(self) -> list[TaskHistoryRecord]:
         """读取全部历史；文件尚不存在时返回空列表。"""
-        if not self.history_file.exists():
-            return []
+        records, _ = self._read_all_with_encoding()
+        return records
 
+    def _read_all_with_encoding(self) -> tuple[list[TaskHistoryRecord], str]:
         try:
             raw_data = self.history_file.read_bytes()
-            data = self._decode_json(raw_data)
+            data, encoding = self._decode_json(raw_data)
+        except FileNotFoundError:
+            return [], "utf-8"
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
             raise ValueError(f"无法读取任务历史: {error}") from error
 
         if not isinstance(data, list):
             raise ValueError("任务历史 JSON 顶层必须是列表")
-        return [self._record_from_dict(item) for item in data]
+        return [self._record_from_dict(item) for item in data], encoding
 
     def get_by_task_id(self, task_id: str) -> TaskHistoryRecord | None:
         """根据唯一任务编号查询记录。"""
@@ -110,28 +131,33 @@ class HistoryStorage:
                 return record
         return None
 
-    def _write_all(self, records: list[TaskHistoryRecord]) -> None:
+    def _write_all(self, records: list[TaskHistoryRecord], encoding: str) -> None:
         """先写临时文件，再替换正式 JSON 文件。"""
-        self.history_file.parent.mkdir(parents=True, exist_ok=True)
-        temporary_file = self.history_file.with_suffix(
-            self.history_file.suffix + ".tmp"
-        )
-        if (
-            self.history_file.exists()
-            and self._last_read_encoding != "utf-8"
-        ):
+        if encoding != "utf-8":
             backup_file = self.history_file.with_suffix(
                 self.history_file.suffix + ".legacy.bak"
             )
             if not backup_file.exists():
                 shutil.copy2(self.history_file, backup_file)
         payload = [self._record_to_dict(record) for record in records]
-        temporary_file.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        temporary_file.replace(self.history_file)
-        self._last_read_encoding = "utf-8"
+        temporary_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=self.history_file.parent,
+                prefix=f".{self.history_file.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as temporary:
+                temporary_path = Path(temporary.name)
+                json.dump(payload, temporary, ensure_ascii=False, indent=2)
+                temporary.flush()
+                os.fsync(temporary.fileno())
+            os.replace(temporary_path, self.history_file)
+        finally:
+            if temporary_path is not None:
+                temporary_path.unlink(missing_ok=True)
 
     def _decode_json(self, raw_data: bytes):
         """Read UTF-8 first, then bounded legacy Windows Chinese encodings."""
@@ -143,8 +169,7 @@ class HistoryStorage:
             except (UnicodeDecodeError, json.JSONDecodeError) as error:
                 last_error = error
                 continue
-            self._last_read_encoding = encoding
-            return data
+            return data, encoding
         if last_error is not None:
             raise last_error
         raise UnicodeDecodeError("utf-8", raw_data, 0, 1, "unknown encoding")

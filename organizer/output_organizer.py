@@ -1,8 +1,11 @@
 """Safely copy successful extraction outputs into one task output directory."""
 
-import shutil
+import errno
+import hashlib
 import re
+import shutil
 from pathlib import Path
+from typing import Iterator
 
 from execution.output_paths import OutputPathGenerator
 from organizer.final_content_resolver import FinalContentRootResolver
@@ -22,16 +25,22 @@ class OutputOrganizer:
     """Create user-facing final outputs without deleting extraction results."""
 
     OUTPUT_DIRECTORY_NAME = "GameArchive_Output"
+    DEFAULT_COPY_RESERVE_BYTES = 64 * 1024 * 1024
 
     def __init__(
         self,
         resolver: FinalContentRootResolver | None = None,
         duplicate_detector: DuplicateContentDetector | None = None,
         delivery_unit_resolver: DeliveryUnitResolver | None = None,
+        *,
+        copy_reserve_bytes: int = DEFAULT_COPY_RESERVE_BYTES,
     ) -> None:
+        if copy_reserve_bytes < 0:
+            raise ValueError("copy_reserve_bytes must be non-negative")
         self.resolver = resolver or FinalContentRootResolver()
         self.duplicate_detector = duplicate_detector or DuplicateContentDetector()
         self.delivery_unit_resolver = delivery_unit_resolver or DeliveryUnitResolver()
+        self.copy_reserve_bytes = copy_reserve_bytes
         self.last_duplicate_records: list[DuplicateContentRecord] = []
         self.last_delivery_units: list[DeliveryUnit] = []
 
@@ -71,7 +80,11 @@ class OutputOrganizer:
     ) -> tuple[list[OrganizedOutputRoot], list[FinalContentCandidate]]:
         """Resolve all candidates, copy selections, and verify each copy."""
         task_root = Path(task_path).expanduser().resolve()
-        final_root = task_root / self.OUTPUT_DIRECTORY_NAME
+        delivery_parent = task_root.parent if task_root.is_file() else task_root
+        owned_set = {
+            Path(path).expanduser().resolve()
+            for path in (runtime_owned_paths or [])
+        }
         candidates = self.resolver.resolve(outputs, runtime_owned_paths)
         candidates, self.last_delivery_units = self.delivery_unit_resolver.resolve(
             candidates
@@ -104,13 +117,16 @@ class OutputOrganizer:
                             candidate.selection_status = unit.selection_status
                             candidate.selection_reason = unit.selection_reason
                             break
+        self.delivery_unit_resolver.include_ancestor_content(
+            candidates, self.last_delivery_units, owned_set
+        )
         self.last_duplicate_records = self.duplicate_detector.detect(candidates)
         selected = [item for item in candidates if item.is_final_content]
         if not selected:
             return [], candidates
 
-        final_root.mkdir(parents=True, exist_ok=True)
-        organized: list[OrganizedOutputRoot] = []
+        delivery_parent.mkdir(parents=True, exist_ok=True)
+        delivery_plan = []
         for candidate in selected:
             source = candidate.content_root
             if not source.exists():
@@ -118,25 +134,41 @@ class OutputOrganizer:
                     f"Final content root does not exist: {source}"
                 )
 
-            # An already organized result does not need to be copied again.
-            if source == final_root or final_root in source.parents:
-                candidate.final_output_path = source
-                organized.append(
-                    OrganizedOutputRoot(
-                        archive_path=candidate.source_archive,
-                        physical_pipeline_output_path=candidate.physical_root,
-                        logical_output_root=candidate.logical_root,
-                        final_content_root=candidate.content_root,
-                        final_output_path=source,
-                        selection_reason=candidate.selection_reason,
-                    )
-                )
-                continue
-
             base_name = self._destination_name(candidate)
-            destination = self._available_destination(final_root, base_name)
-            self._copy_candidate(candidate, destination)
-            self._verify_copy(candidate, destination)
+            resolved_source = source.resolve()
+            is_runtime_owned = (
+                resolved_source in owned_set
+                or any(parent in owned_set for parent in resolved_source.parents)
+            )
+            # Only treat an output as already in place when it sits directly
+            # under the task root with its clean final name and is NOT run-owned temp.
+            already_in_place = (
+                resolved_source.parent == delivery_parent
+                and resolved_source.name == base_name
+                and not is_runtime_owned
+                and not candidate.excluded_owned_outputs
+            )
+            delivery_plan.append((candidate, base_name, already_in_place))
+
+        copies = [candidate for candidate, _, in_place in delivery_plan if not in_place]
+        if len(copies) > 1:
+            copy_bytes = sum(
+                self._copy_size(
+                    candidate.content_root,
+                    {path.resolve() for path in candidate.excluded_owned_outputs},
+                )
+                for candidate in copies
+            )
+            self._check_copy_space(delivery_parent, copy_bytes)
+
+        organized: list[OrganizedOutputRoot] = []
+        for candidate, base_name, already_in_place in delivery_plan:
+            if already_in_place:
+                destination = candidate.content_root
+            else:
+                destination = self._available_destination(delivery_parent, base_name)
+                self._copy_candidate(candidate, destination)
+                self._verify_copy(candidate, destination)
             candidate.final_output_path = destination
             organized.append(
                 OrganizedOutputRoot(
@@ -173,6 +205,8 @@ class OutputOrganizer:
     ) -> None:
         source = candidate.content_root
         excluded = {path.resolve() for path in candidate.excluded_owned_outputs}
+        self._check_copy_space(destination.parent, self._copy_size(source, excluded))
+
         if source.is_dir():
             def ignore(directory: str, names: list[str]) -> list[str]:
                 current = Path(directory)
@@ -187,6 +221,21 @@ class OutputOrganizer:
             destination.mkdir(parents=False, exist_ok=False)
             shutil.copy2(source, destination / source.name)
 
+    @classmethod
+    def _copy_size(cls, source: Path, excluded: set[Path]) -> int:
+        return sum(path.stat().st_size for path in cls._iter_files(source, excluded))
+
+    def _check_copy_space(self, destination_parent: Path, copy_bytes: int) -> None:
+        required_bytes = copy_bytes + self.copy_reserve_bytes
+        free_bytes = shutil.disk_usage(destination_parent).free
+        if free_bytes < required_bytes:
+            raise OSError(
+                errno.ENOSPC,
+                f"磁盘空间不足：可用 {free_bytes} 字节，"
+                f"需要 {required_bytes} 字节（含预留 {self.copy_reserve_bytes} 字节）",
+                destination_parent,
+            )
+
     def _verify_copy(
         self, candidate: FinalContentCandidate, destination: Path
     ) -> None:
@@ -199,11 +248,22 @@ class OutputOrganizer:
             raise OSError("Final output verification failed")
 
     @staticmethod
-    def _manifest(root: Path, excluded: set[Path]) -> dict[str, int]:
+    def _manifest(
+        root: Path, excluded: set[Path]
+    ) -> dict[str, tuple[int, str]]:
         excluded = {path.resolve() for path in excluded}
         if root.is_file():
-            return {root.name: root.stat().st_size}
-        manifest: dict[str, int] = {}
+            return {root.name: OutputOrganizer._file_fingerprint(root)}
+        return {
+            path.relative_to(root).as_posix(): OutputOrganizer._file_fingerprint(path)
+            for path in OutputOrganizer._iter_files(root, excluded)
+        }
+
+    @staticmethod
+    def _iter_files(root: Path, excluded: set[Path]) -> Iterator[Path]:
+        if root.is_file():
+            yield root
+            return
         stack = [root]
         while stack:
             current = stack.pop()
@@ -214,8 +274,16 @@ class OutputOrganizer:
                 if child.is_dir():
                     stack.append(child)
                 elif child.is_file():
-                    manifest[str(child.relative_to(root))] = child.stat().st_size
-        return manifest
+                    yield child
+
+    @staticmethod
+    def _file_fingerprint(path: Path) -> tuple[int, str]:
+        size = path.stat().st_size
+        digest = hashlib.sha256()
+        with path.open("rb") as source:
+            for block in iter(lambda: source.read(1024 * 1024), b""):
+                digest.update(block)
+        return size, digest.hexdigest()
 
     @staticmethod
     def _available_destination(final_root: Path, base_name: str) -> Path:

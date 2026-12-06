@@ -1,6 +1,7 @@
 """Host-scoped embedded candidate regressions; no historical sample claims."""
 
 import hashlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -50,6 +51,7 @@ class EmbeddedCandidateResolutionTests(unittest.TestCase):
         (plan.output_path / "payload.txt").write_text("correct content")
         return ExtractionResult(True, "ok", plan.output_path, status=Status.SUCCESS)
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows-only WinRAR fixture builder")
     def test_crc_valid_decoy_then_real_rar5_uses_full_validation(self):
         rar = self.require_rar_fixture_builder()
         payload = self.root / "payload.txt"
@@ -68,6 +70,7 @@ class EmbeddedCandidateResolutionTests(unittest.TestCase):
         self.assertEqual(hashlib.sha256(self.host.read_bytes()).digest(), before)
         self.assertFalse(list(self.root.glob(".gam_candidate_*")))
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows-only WinRAR fixture builder")
     def test_real_header_encrypted_rar5_after_decoy_manual_password(self):
         """A real encrypted payload must remain reachable after a CRC-valid decoy."""
         rar = self.require_rar_fixture_builder()
@@ -344,6 +347,7 @@ class EmbeddedCandidateResolutionTests(unittest.TestCase):
         self.assertFalse(result.success)
         self.assertIn("SOURCE_CHANGED", result.error_message)
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows-only WinRAR fixture builder")
     def test_real_rar_listing_success_but_data_crc_failure_is_rejected(self):
         from extractor.embedded_work import EmbeddedWork
         rar = self.require_rar_fixture_builder()
@@ -381,7 +385,12 @@ class EmbeddedCandidateResolutionTests(unittest.TestCase):
                 else:
                     payload = self.root / "input.txt"
                     payload.write_text("correct content")
-                    subprocess.run([r"C:\Program Files\7-Zip\7z.exe", "a", str(archive), str(payload)],
+                    seven_zip = (
+                        shutil.which("7zz")
+                        or shutil.which("7z")
+                        or r"C:\Program Files\7-Zip\7z.exe"
+                    )
+                    subprocess.run([seven_zip, "a", str(archive), str(payload)],
                                    check=True, capture_output=True, timeout=30)
                 self.host.write_bytes(b"\xff\xd8\xffhost" + archive.read_bytes())
                 result = ExtractionCoordinator().process(self.host)

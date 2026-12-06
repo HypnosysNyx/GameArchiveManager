@@ -1,9 +1,16 @@
 """Small, embeddable Tkinter form for editing safe application settings."""
 
+from __future__ import annotations
+
 import json
 from pathlib import Path
-import tkinter as tk
-from tkinter import filedialog, messagebox
+try:
+    import tkinter as tk
+    from tkinter import filedialog, messagebox
+except ImportError:
+    tk = None  # type: ignore[assignment]
+    filedialog = None  # type: ignore[assignment]
+    messagebox = None  # type: ignore[assignment]
 
 from config.config_loader import ConfigLoader
 from config.settings import Settings
@@ -193,7 +200,10 @@ def build(
     return _SettingsForm(parent, config_path, colors, on_theme, language, on_language, on_password_library)
 
 
-class _SettingsForm(tk.Frame):
+_SETTINGS_FORM_BASE = tk.Frame if tk is not None else object
+
+
+class _SettingsForm(_SETTINGS_FORM_BASE):
     """A left-hand settings navigator with one compact group shown at a time."""
 
     def __init__(self, parent: tk.Misc, config_path: str | Path, colors: dict[str, str], on_theme, language: str, on_language, on_password_library=None) -> None:

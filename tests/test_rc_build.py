@@ -66,6 +66,7 @@ class ReleaseBuildTests(unittest.TestCase):
             self.assertIn(f"version: {APP_VERSION}", log_text)
             self.assertIn(f"build: {BUILD_TYPE}", log_text)
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows-only LOCALAPPDATA paths")
     def test_default_runtime_data_paths_use_local_app_data(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             local_app_data = Path(temp_dir)
@@ -79,6 +80,7 @@ class ReleaseBuildTests(unittest.TestCase):
                     expected / "history" / "task_history.json",
                 )
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows-only frozen executable and portable config")
     def test_frozen_runtime_uses_executable_directory_for_tools_and_config(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)

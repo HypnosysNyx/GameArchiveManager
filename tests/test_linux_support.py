@@ -11,12 +11,19 @@ from unittest.mock import Mock, patch
 from application import runtime_paths as paths
 from application.app_service import GameArchiveService
 from config.settings import Settings
-from gui import window_place
 from main import offer_lz4_install, offer_seven_zip_install
 from password.session_store import PasswordStoreError, SessionPasswordStore
 from tools.models import ToolName
 from tools.tool_manager import ToolManager
 from version import APP_NAME
+
+try:
+    import tkinter as tk
+except ImportError:
+    HAS_TKINTER = False
+else:
+    HAS_TKINTER = True
+    from gui import window_place
 
 
 class LinuxSupportTests(unittest.TestCase):
@@ -24,6 +31,9 @@ class LinuxSupportTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
+        home = patch.object(Path, 'home', return_value=self.root / 'home')
+        home.start()
+        self.addCleanup(home.stop)
         platform = patch('sys.platform', 'linux')
         platform.start()
         self.addCleanup(platform.stop)
@@ -90,9 +100,22 @@ class LinuxSupportTests(unittest.TestCase):
             run.assert_not_called()
 
     def test_invalid_native_version_is_rejected_and_next_candidate_used(self):
-        bad, good = self.native_file('7z'), self.native_file('7zz')
-        with patch('tools.tool_manager.shutil.which', side_effect=lambda name: str({'7z': bad, '7zz': good}[name]) if name in ('7z', '7zz') else None), patch('tools.tool_manager.subprocess.run', side_effect=lambda argv, **kw: subprocess.CompletedProcess(argv, 0, 'unrelated 1.0' if argv[0] == str(bad.resolve()) else '7-Zip 25.01', '')):
+        bad, good = self.native_file('7zz'), self.native_file('7z')
+        candidates = {'7zz': str(bad), '7z': str(good)}
+
+        def version(argv, **kwargs):
+            output = 'unrelated 1.0' if argv[0] == str(bad.resolve()) else '7-Zip 25.01'
+            return subprocess.CompletedProcess(argv, 0, output, '')
+
+        with (
+            patch('tools.tool_manager.shutil.which', side_effect=candidates.get),
+            patch('tools.tool_manager.subprocess.run', side_effect=version) as run,
+        ):
             self.assertEqual(good.resolve(), ToolManager(project_root=self.root).get_tool_path(ToolName.SEVEN_ZIP))
+        self.assertEqual(
+            [[str(bad.resolve()), 'i'], [str(good.resolve()), 'i']],
+            [probe.args[0] for probe in run.call_args_list],
+        )
 
     def test_linux_install_paths_do_not_prompt_download_or_run_winget(self):
         with patch('tools.tool_manager.shutil.which', return_value=None):
@@ -207,8 +230,8 @@ class LinuxSupportTests(unittest.TestCase):
             self.assertEqual([], store.passwords())
             self.assertEqual(['persist-fixture'], SessionPasswordStore(path).passwords())
 
+    @unittest.skipUnless(HAS_TKINTER, "Legacy GUI requires tkinter")
     def test_fresh_gui_boots_without_secret_service(self):
-        import tkinter as tk
         from gui import app as module
 
         root = tk.Tk()
@@ -237,6 +260,7 @@ class LinuxSupportTests(unittest.TestCase):
             self.assertEqual([], store.passwords())
             self.assertNotIn('secret-fixture', str(raised.exception))
 
+    @unittest.skipUnless(HAS_TKINTER, "Legacy window placement requires tkinter")
     def test_linux_maximize_is_remembered_and_restored_using_tk_attribute(self):
         widget = Mock()
         widget.winfo_x.return_value = widget.winfo_y.return_value = 10
@@ -252,20 +276,20 @@ class LinuxSupportTests(unittest.TestCase):
         widget.attributes.assert_called_with('-zoomed', True)
         widget.state.assert_not_called()
 
+    @unittest.skipUnless(HAS_TKINTER, "Legacy window placement requires tkinter")
     def test_unsupported_linux_maximize_does_not_crash(self):
         widget = Mock()
-        import tkinter
-        widget.attributes.side_effect = tkinter.TclError('unsupported')
+        widget.attributes.side_effect = tk.TclError('unsupported')
         with patch.object(window_place, '_load', return_value={'main': {'x': 1, 'y': 1, 'maximized': True}}), patch.object(window_place, '_on_screen', return_value=True):
             window_place.restore_maximized('main', widget)
 
+    @unittest.skipUnless(HAS_TKINTER, "Legacy window placement requires tkinter")
     def test_unsupported_zoom_attribute_still_remembers_normal_geometry(self):
-        import tkinter
         widget = Mock()
         widget.winfo_x.return_value = widget.winfo_y.return_value = 10
         widget.winfo_width.return_value = 900
         widget.winfo_height.return_value = 520
-        widget.attributes.side_effect = tkinter.TclError('unsupported')
+        widget.attributes.side_effect = tk.TclError('unsupported')
         with patch.object(window_place, '_load', return_value={}), patch.object(window_place, '_save') as save:
             window_place.remember('main', widget)
             self.assertFalse(save.call_args.args[0]['main']['maximized'])

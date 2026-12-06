@@ -955,11 +955,18 @@ class GameArchiveApp:
         dialog.destroy()
 
 
-def main() -> None:
+def main() -> int:
+    try:
+        from gui import qt_app
+
+        return qt_app.main()
+    except ImportError:
+        pass
     window = tk.Tk()
     GameArchiveApp(window)
     window.mainloop()
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

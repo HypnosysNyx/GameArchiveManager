@@ -102,9 +102,13 @@ class ToolManager:
                 return None
             if configured_path is not None:
                 return Path(configured_path).expanduser().resolve()
-            names = ("7z", "7zz", "7za") if tool_name is ToolName.SEVEN_ZIP else ("lz4",)
+            # Prefer official standalone 7zz (full RAR5 support) over distro 7z (+dfsg).
+            names = ("7zz", "7z", "7za") if tool_name is ToolName.SEVEN_ZIP else ("lz4",)
             for executable in names:
                 candidates = self._project_candidates(executable)
+                local_bin = Path.home() / ".local" / "bin" / executable
+                if local_bin.is_file():
+                    candidates.append(local_bin)
                 match = shutil.which(executable)
                 if match:
                     candidates.append(Path(match))

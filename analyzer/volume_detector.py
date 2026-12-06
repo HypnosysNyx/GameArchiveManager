@@ -18,9 +18,18 @@ class SplitArchiveDetector:
     """Describe one local volume set and its reliably detectable gaps."""
 
     NUMBERED_PATTERN = re.compile(
-        r"^(?P<base>.+\.(?P<format>7z|zip))\.(?P<index>\d{3})$",
+        r"^(?P<base>.+\.(?P<format>7z|zip|rar))\.(?P<index>\d{3})$",
         re.IGNORECASE,
     )
+    DISGUISED_NUMBERED_PATTERN = re.compile(
+        r"^(?P<base>.+\.(?P<ext>mp4|mkv|avi|mov|webm|ts|flv|jpg|jpeg|png|gif|webp|bmp|bin|dat))\.(?P<index>\d{3})$",
+        re.IGNORECASE,
+    )
+    VOLUME_HEADER_SIGNATURES = {
+        "ZIP": (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"),
+        "RAR": (b"Rar!\x1a\x07\x00", b"Rar!\x1a\x07\x01\x00"),
+        "7Z": (b"7z\xbc\xaf\x27\x1c",),
+    }
     PART_RAR_PATTERN = re.compile(
         r"^(?P<base>.+)\.part(?P<index>\d+)\.rar$",
         re.IGNORECASE,
@@ -37,6 +46,10 @@ class SplitArchiveDetector:
         numbered = self.NUMBERED_PATTERN.match(name)
         if numbered:
             return self._numbered_set(path, numbered)
+
+        disguised = self.DISGUISED_NUMBERED_PATTERN.match(name)
+        if disguised:
+            return self._disguised_numbered_set(path, disguised)
 
         part_rar = self.PART_RAR_PATTERN.match(name)
         if part_rar:
@@ -55,6 +68,53 @@ class SplitArchiveDetector:
                 for candidate in self._siblings(path)
             ):
                 return self._old_rar_set(path, base)
+        return None
+
+    def _disguised_numbered_set(self, path: Path, match: re.Match) -> VolumeSet | None:
+        """Recognize disguised numbered split volumes (e.g., .mp4.001) only when
+        volume 001 begins with a verified archive header signature."""
+        base = match.group("base")
+        indexed: dict[int, Path] = {}
+        for candidate in self._siblings(path):
+            candidate_match = self.DISGUISED_NUMBERED_PATTERN.match(candidate.name)
+            if (
+                candidate_match
+                and candidate_match.group("base").casefold() == base.casefold()
+            ):
+                indexed[int(candidate_match.group("index"))] = candidate.resolve()
+
+        first_volume = indexed.get(1)
+        if first_volume is None or not first_volume.is_file():
+            return None
+        detected_format = self._probe_header_format(first_volume)
+        if detected_format is None:
+            return None
+
+        missing = self._numbered_gaps(
+            indexed,
+            lambda index: (path.parent / f"{base}.{index:03d}").resolve(),
+            first_index=1,
+        )
+        if max(indexed, default=0) == 1:
+            missing.append((path.parent / f"{base}.002").resolve())
+        return VolumeSet(
+            entry_path=first_volume,
+            archive_format=detected_format,
+            group_id=str(first_volume).casefold(),
+            volume_files=[indexed[index] for index in sorted(indexed)],
+            missing_files=missing,
+        )
+
+    @classmethod
+    def _probe_header_format(cls, file_path: Path) -> str | None:
+        try:
+            with file_path.open("rb") as source:
+                header = source.read(8)
+        except OSError:
+            return None
+        for fmt, signatures in cls.VOLUME_HEADER_SIGNATURES.items():
+            if any(header.startswith(sig) for sig in signatures):
+                return fmt
         return None
 
     def _numbered_set(self, path: Path, match: re.Match) -> VolumeSet:

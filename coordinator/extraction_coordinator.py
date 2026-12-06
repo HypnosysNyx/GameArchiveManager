@@ -1,7 +1,9 @@
 """协调单个压缩包的分析、计划、解压和有限密码重试。"""
 
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
+from typing import Callable
 
 from analyzer.archive_analyzer import ArchiveAnalyzer
 from config.settings import Settings
@@ -15,6 +17,7 @@ from extractor.extractor_models import (
     ExtractionResult,
     ExtractionStatus,
 )
+from extractor.seven_zip import CancelledExtraction
 from password.models import PasswordCandidate
 from password.session_store import SessionPasswordStore
 from recovery.manual import (
@@ -36,9 +39,9 @@ class _CachedFirstResultExtractor:
     """让 PasswordRetryExecutor 复用已经执行过的首次结果。"""
 
     def __init__(
-        self, extractor: ExtractorAdapter, first_result: ExtractionResult
+        self, extract: Callable[..., ExtractionResult], first_result: ExtractionResult
     ) -> None:
-        self.extractor = extractor
+        self._extract = extract
         self.first_result = first_result
         self.first_result_returned = False
 
@@ -47,7 +50,7 @@ class _CachedFirstResultExtractor:
         if password is None and not self.first_result_returned:
             self.first_result_returned = True
             return self.first_result
-        return self.extractor.extract(plan, password=password)
+        return self._extract(plan, password=password)
 
 
 class ExtractionCoordinator:
@@ -111,7 +114,7 @@ class ExtractionCoordinator:
         max_password_attempts: int = 20,
         manual_password_callback: ManualPasswordCallback | None = None,
         session_password_store: SessionPasswordStore | None = None,
-        cancelled=None,
+        cancelled: Callable[[], bool] | None = None,
     ) -> CoordinatorResult:
         """分析并处理一个压缩包，不递归、不整理、不删除文件。"""
         archive = Path(archive_path).expanduser().resolve()
@@ -144,6 +147,9 @@ class ExtractionCoordinator:
                 f"真实格式={archive_info.real_format}, "
                 f"是否伪装={archive_info.is_fake_extension}"
             )
+            # EmbeddedResolver carries its own cancellation diagnostics.
+            if not archive_info.is_embedded_archive and cancelled is not None and cancelled():
+                return self._failed_result(archive, CancelledExtraction(), steps)
 
             if archive_info.is_multi_volume and archive_info.missing_volume_files:
                 content_info = None
@@ -196,10 +202,12 @@ class ExtractionCoordinator:
                     manual_password_callback, session_password_store, steps,
                     cancelled or (lambda: False)).run()
 
+            extract = self.dispatcher.extract
+            if cancelled is not None:
+                extract = partial(extract, cancelled=cancelled)
+            execute_stage = partial(self._execute_plan_with_fallback, extract=extract)
             if plan.is_composite:
-                composite_result = self.composite_extractor.extract(
-                    plan, self._execute_plan_with_fallback
-                )
+                composite_result = self.composite_extractor.extract(plan, execute_stage)
                 active_plan = composite_result.active_plan
                 first_result = replace(
                     composite_result.extraction_result,
@@ -207,9 +215,7 @@ class ExtractionCoordinator:
                 )
                 steps.extend(composite_result.steps)
             else:
-                active_plan, first_result, execution_steps = (
-                    self._execute_plan_with_fallback(plan)
-                )
+                active_plan, first_result, execution_steps = execute_stage(plan)
                 steps.extend(execution_steps)
 
             if first_result.status is ExtractionStatus.SUCCESS:
@@ -228,7 +234,7 @@ class ExtractionCoordinator:
                 max_attempts=max_password_attempts,
             )
             cached_extractor = _CachedFirstResultExtractor(
-                self.dispatcher, first_result
+                extract, first_result
             )
             retry_executor = PasswordRetryExecutor(
                 plan=active_plan,
@@ -271,6 +277,8 @@ class ExtractionCoordinator:
                         retry_executor.attempt_results[1:]
                     ),
                     composite_stage=self._composite_stage(first_result),
+                    extract=extract,
+                    cancelled=cancelled,
                 )
 
             diagnostics = first_result.stage_diagnostics.copy()
@@ -319,7 +327,7 @@ class ExtractionCoordinator:
             )
 
     def _execute_plan_with_fallback(
-        self, plan: ExtractionPlan
+        self, plan: ExtractionPlan, *, extract: Callable[..., ExtractionResult],
     ) -> tuple[ExtractionPlan, ExtractionResult, list[str]]:
         """执行一个已分析阶段，并按有限列表尝试允许的备用工具。"""
         execution_steps: list[str] = []
@@ -327,7 +335,7 @@ class ExtractionCoordinator:
         tools_attempted: list[ToolName] = []
         if active_plan.selected_tool is not None:
             tools_attempted.append(active_plan.selected_tool)
-        result = self.dispatcher.extract(active_plan)
+        result = extract(active_plan)
         execution_steps.append(
             f"工具 {active_plan.selected_tool.value if active_plan.selected_tool else '无'}"
             f" 执行状态: {result.status.value} - {result.message}"
@@ -350,7 +358,7 @@ class ExtractionCoordinator:
             execution_steps.append(
                 f"备用工具输出目录: {active_plan.output_path or '无'}"
             )
-            result = self.dispatcher.extract(active_plan)
+            result = extract(active_plan)
             execution_steps.append(
                 f"备用工具状态: {result.status.value} - {result.message}"
             )
@@ -361,6 +369,8 @@ class ExtractionCoordinator:
     @staticmethod
     def _allows_fallback(extraction_result: ExtractionResult) -> bool:
         """只允许工具缺失或非密码、非明显损坏的普通失败切换工具。"""
+        if isinstance(extraction_result, CancelledExtraction):
+            return False
         if extraction_result.status is ExtractionStatus.TOOL_NOT_FOUND:
             return True
         if extraction_result.status is not ExtractionStatus.FAILED:
@@ -470,6 +480,8 @@ class ExtractionCoordinator:
         ):
             error_type = "PASSWORD_CANDIDATES_EXHAUSTED"
         user_message = cls._normalized_reason(extraction_result)
+        if isinstance(extraction_result, CancelledExtraction):
+            control_action = "CANCEL_TASK"
         if control_action == "SKIP_ARCHIVE":
             error_type = "USER_SKIPPED_PASSWORD_ARCHIVE"
             user_message = "用户跳过需要密码的当前归档"
@@ -514,11 +526,15 @@ class ExtractionCoordinator:
         steps: list[str],
         automatic_attempt_count: int,
         composite_stage: str,
+        extract: Callable[..., ExtractionResult],
+        cancelled: Callable[[], bool] | None,
     ) -> tuple[ExtractionResult, int, bool, str, str]:
         """Retry only the active failed stage using explicit UI decisions."""
         attempts = 0
         result = last_result
         while attempts < self.MAX_MANUAL_PASSWORD_ATTEMPTS:
+            if cancelled is not None and cancelled():
+                return result, attempts, False, "CANCELLED", "CANCEL_TASK"
             request = ManualPasswordRequest(
                 archive_path=plan.archive_path,
                 archive_format=plan.detected_format,
@@ -546,10 +562,10 @@ class ExtractionCoordinator:
                 output_path=self._manual_retry_output_path(plan),
                 requires_password=False,
             )
-            result = self.dispatcher.extract(
-                retry_plan, password=response.password
-            )
+            result = extract(retry_plan, password=response.password)
             steps.append(f"人工密码尝试 {attempts}: {result.status.value}")
+            if isinstance(result, CancelledExtraction):
+                return result, attempts, False, "CANCELLED", "CANCEL_TASK"
             if result.status is ExtractionStatus.SUCCESS:
                 if session_store is not None:
                     session_store.add_verified(response.password)

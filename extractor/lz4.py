@@ -2,11 +2,13 @@
 
 import subprocess
 from pathlib import Path
+from typing import Callable
 
 from config.settings import Settings
 from cleanup.runtime_tracker import register_created_directory
 from execution.models import ExtractionPlan
 from extractor.extractor_models import ExtractionResult, ExtractionStatus
+from extractor.seven_zip import CancelledExtraction, run_extraction_command
 from tools.models import ToolName
 from tools.tool_manager import ToolManager
 
@@ -36,11 +38,14 @@ class Lz4Extractor:
                 self.tool_manager.set_tool_path(ToolName.LZ4, configured_path)
 
     def extract(
-        self, plan: ExtractionPlan, password: str | None = None
+        self, plan: ExtractionPlan, password: str | None = None,
+        cancelled: Callable[[], bool] | None = None,
     ) -> ExtractionResult:
         """执行一个 LZ4 计划，输出目录中只生成一个解压文件。"""
         archive = plan.archive_path.expanduser().resolve()
         output = plan.output_path.expanduser().resolve() if plan.output_path else None
+        if cancelled is not None and cancelled():
+            return CancelledExtraction(output_path=output, tool_used=ToolName.LZ4)
 
         if not plan.can_execute:
             return ExtractionResult(
@@ -108,14 +113,10 @@ class Lz4Extractor:
         try:
             output.mkdir(parents=True, exist_ok=False)
             register_created_directory(output)
-            completed = subprocess.run(
+            completed = run_extraction_command(
                 [str(tool_path), "-d", str(archive), str(output_file)],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                errors="replace",
-                check=False,
                 timeout=self.process_timeout_seconds,
+                cancelled=cancelled,
             )
         except subprocess.TimeoutExpired:
             return ExtractionResult(
@@ -145,6 +146,8 @@ class Lz4Extractor:
                 status=ExtractionStatus.FAILED,
             )
 
+        if completed is None:
+            return CancelledExtraction(output_path=output, tool_used=ToolName.LZ4)
         if completed.returncode == 0:
             return ExtractionResult(
                 success=True,

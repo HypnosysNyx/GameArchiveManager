@@ -2,6 +2,7 @@
 
 import base64
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -17,6 +18,7 @@ class PasswordStoreTests(unittest.TestCase):
             self.assertEqual([], SessionPasswordStore(path).passwords())
             self.assertFalse(path.exists())
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows-only DPAPI password fixture")
     def test_saved_passwords_are_available_to_a_new_store(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "passwords.json"
@@ -33,6 +35,7 @@ class PasswordStoreTests(unittest.TestCase):
             self.assertEqual(len(values), len(reloaded.candidates()))
             self.assertEqual(0, len(reloaded))
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows-only DPAPI version-one library")
     def test_existing_version_one_library_remains_readable(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "passwords.json"
@@ -60,6 +63,7 @@ class PasswordStoreTests(unittest.TestCase):
                         SessionPasswordStore(path)
                     self.assertEqual(raw, path.read_text(encoding="utf-8"))
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows-only DPAPI decryption")
     def test_decryption_failure_is_explicit_and_sanitized(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "passwords.json"
@@ -69,6 +73,7 @@ class PasswordStoreTests(unittest.TestCase):
                     SessionPasswordStore(path)
             self.assertNotIn("kept-secret", str(raised.exception))
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows-only DPAPI atomic replace")
     def test_atomic_replace_failure_keeps_file_and_in_memory_library(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "passwords.json"
@@ -84,6 +89,7 @@ class PasswordStoreTests(unittest.TestCase):
             self.assertEqual([], list(path.parent.glob(".passwords-*.tmp")))
             self.assertEqual(["existing-password"], SessionPasswordStore(path).passwords())
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows-only DPAPI encryption")
     def test_encryption_failure_keeps_previous_values(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "passwords.json"
@@ -98,6 +104,7 @@ class PasswordStoreTests(unittest.TestCase):
             self.assertEqual(before, path.read_bytes())
             self.assertEqual([], list(path.parent.glob(".passwords-*.tmp")))
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows-only DPAPI password fixture")
     def test_verified_passwords_stay_session_only(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "passwords.json"

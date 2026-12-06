@@ -2,7 +2,7 @@
 .SYNOPSIS
 Build an unsigned Windows x64 candidate zip without touching existing dist/.
 .DESCRIPTION
-Requires x64 Windows Python 3.10+ with Tk and requirements-build.txt installed:
+Requires x64 Windows Python 3.10+ with Tcl/Tk and requirements-build.txt installed:
   python -m pip install -r requirements-build.txt
   ./scripts/build_windows_release.ps1 -ExpectedVersion 0.3.0
 Use -PythonExe <venv python.exe> for an explicit interpreter. Version always comes
@@ -40,8 +40,8 @@ if ($version -notmatch '^\d+\.\d+\.\d+(rc\d+)?$') { throw "Unsupported version: 
 if ($ExpectedVersion -and $ExpectedVersion -cne $version) {
     throw "version.py APP_VERSION is $version; expected $ExpectedVersion. No version was changed."
 }
-& $PythonExe -I -B -c 'import PyInstaller, tkinter; tkinter.Tcl()'
-if ($LASTEXITCODE -ne 0) { throw 'Install requirements-build.txt and a Python distribution with Tk first.' }
+& $PythonExe -I -B -c 'import PyInstaller, tkinter; from PySide6 import QtCore, QtGui, QtWidgets; tkinter.Tcl()'
+if ($LASTEXITCODE -ne 0) { throw 'Install requirements-build.txt (including PySide6) and a Python distribution with Tcl/Tk first.' }
 
 $artifactRoot = Join-Path $projectRoot '.vm_gate/release_artifacts'
 [void][System.IO.Directory]::CreateDirectory($artifactRoot)
@@ -64,6 +64,10 @@ packages = {"analyzer", "application", "cleanup", "config", "coordinator", "exec
             "extractor", "gui", "history", "logging_system", "organizer", "password",
             "pipeline", "recovery", "report", "rules", "scanner", "security", "task", "tools"}
 files = [root / "main.py", root / "version.py", root / "LICENSE"]
+for name in ("pan_machine.py", "GameArchiveManager.spec"):
+    path = root / name
+    if path.exists() or path.is_symlink():
+        files.append(path)
 for package in sorted(packages):
     files.extend(sorted((root / package).rglob("*.py")))
 for source in files:
@@ -74,29 +78,18 @@ for source in files:
     target = stage / source.relative_to(root)
     target.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(source, target)
-(stage / "gui_launcher.py").write_text("from gui.app import main\nif __name__ == '__main__':\n    main()\n", encoding="utf-8")
+(stage / "gui_launcher.py").write_text("from gui.qt_app import main\nif __name__ == '__main__':\n    raise SystemExit(main())\n", encoding="utf-8")
 '@
 $stageCode | & $PythonExe -I -B - $projectRoot $sourceDirectory
 if ($LASTEXITCODE -ne 0) { throw 'Product-source staging failed.' }
 
-# The existing spec builds a console main.py only. Keep it untouched and generate
-# this dual-entrypoint spec inside the invocation-owned build directory instead.
+# Use the same spec for direct builds and isolated candidates.
 $spec = @'
 # -*- mode: python ; coding: utf-8 -*-
-from PyInstaller.utils.hooks.tcl_tk import tcltk_info
-import os
-if not tcltk_info.available:
-    raise RuntimeError('Working Tcl/Tk is required; refusing a GUI-less package')
-gui = Analysis([os.path.join(SPECPATH, 'gui_launcher.py')], pathex=[SPECPATH], binaries=[], datas=[], hiddenimports=[])
-cli = Analysis([os.path.join(SPECPATH, 'main.py')], pathex=[SPECPATH], binaries=[], datas=[], hiddenimports=[])
-gui_pyz = PYZ(gui.pure)
-cli_pyz = PYZ(cli.pure)
-gui_exe = EXE(gui_pyz, gui.scripts, [], exclude_binaries=True,
-              name='GameArchiveManager', console=False, debug=False, strip=False, upx=False)
-cli_exe = EXE(cli_pyz, cli.scripts, [], exclude_binaries=True,
-              name='GameArchiveManager-CLI', console=True, debug=False, strip=False, upx=False)
-COLLECT(gui_exe, cli_exe, gui.binaries, cli.binaries, gui.datas, cli.datas,
-        name='RELEASE_DIRECTORY', strip=False, upx=False)
+from pathlib import Path
+release_directory = 'RELEASE_DIRECTORY'
+product_spec = Path(SPECPATH) / 'GameArchiveManager.spec'
+exec(compile(product_spec.read_bytes(), str(product_spec), 'exec'))
 '@
 $spec = $spec.Replace('RELEASE_DIRECTORY', $releaseName)
 $specPath = Join-Path $sourceDirectory 'candidate.spec'
@@ -129,13 +122,26 @@ for filename, expected in (("GameArchiveManager.exe", 2), ("GameArchiveManager-C
 for file in root.rglob("*"):
     assert not file.is_symlink(), "Unexpected symlink"
     name = file.name.lower()
-    assert name not in {"7z.exe", "7za.exe", "7zz.exe", "7z.dll", "7za.dll", "7zxa.dll", "unrar.exe", "winrar.exe", "lz4.exe"}, "External unpacker in package"
+    assert name not in {"7z.exe", "7za.exe", "7zr.exe", "7zz.exe", "7z.dll", "7za.dll", "7zxa.dll",
+                        "unrar.exe", "unrar.dll", "rar.exe", "winrar.exe", "lz4.exe", "lz4.dll", "liblz4.dll"}, "External unpacker in package"
     assert file.suffix.lower() != ".exe" or file.relative_to(root).as_posix() in {"GameArchiveManager.exe", "GameArchiveManager-CLI.exe"}, "Unexpected executable"
     assert name not in {"config.json", "task_history.json", ".env"}, "Local state in package"
 print("PASS x64 GUI/console PE subsystems and package boundary")
 '@
 $inspectCode | & $PythonExe -I -B - $releaseDirectory
 if ($LASTEXITCODE -ne 0) { throw 'Candidate package inspection failed.' }
+
+$inspectQtCode = @'
+from pathlib import Path
+import sys
+qt = Path(sys.argv[1]) / "_internal" / "PySide6"
+for required in ("QtCore.pyd", "QtGui.pyd", "QtWidgets.pyd", "plugins/platforms/qwindows.dll"):
+    if not (qt / required).is_file():
+        raise SystemExit("Missing bundled PySide6 runtime: " + required)
+print("PASS bundled PySide6 modules and qwindows platform plugin")
+'@
+$inspectQtCode | & $PythonExe -I -B - $releaseDirectory
+if ($LASTEXITCODE -ne 0) { throw 'Candidate PySide6 inspection failed.' }
 
 # Use CreateNew rather than Compress-Archive -Force: an existing zip cannot be replaced.
 Add-Type -AssemblyName System.IO.Compression.FileSystem

@@ -16,8 +16,14 @@ class ArchiveAnalyzer:
         ".png",
         ".bmp",
         ".webp",
+        ".gif",
         ".mp4",
         ".mkv",
+        ".avi",
+        ".mov",
+        ".webm",
+        ".ts",
+        ".flv",
     }
     EMBEDDED_BLOCKED_EXTENSIONS = {
         ".exe",

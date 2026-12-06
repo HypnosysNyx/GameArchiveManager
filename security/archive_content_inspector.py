@@ -26,7 +26,10 @@ class ArchiveContentInspector:
     def inspect(self, archive_info: ArchiveInfo) -> ArchiveContentInfo:
         """返回压缩包内容信息，不解压或写入用户文件。"""
         archive_format = archive_info.real_format.upper()
-        if archive_format in {"RAR", "7Z"} and self.tool_manager is not None:
+        if (
+            archive_format in {"RAR", "7Z"}
+            or (archive_format == "ZIP" and archive_info.is_multi_volume)
+        ) and self.tool_manager is not None:
             return self._inspect_with_seven_zip(archive_info)
         if archive_format != "ZIP":
             return ArchiveContentInfo(
@@ -83,8 +86,23 @@ class ArchiveContentInspector:
             "-ba",
             "-sccUTF-8",
             "-p-",
-            str(archive_info.file_path),
         ]
+        if not archive_info.is_multi_volume:
+            fmt = archive_info.real_format.upper()
+            expected = f".{fmt.lower()}"
+            if archive_info.file_path.suffix.casefold() != expected:
+                if fmt == "7Z":
+                    command.append("-t7z")
+                elif fmt == "ZIP":
+                    command.append("-tzip")
+                elif fmt == "RAR":
+                    try:
+                        with archive_info.file_path.open("rb") as src:
+                            is_rar5 = src.read(8) == b"Rar!\x1a\x07\x01\x00"
+                    except OSError:
+                        is_rar5 = False
+                    command.append("-trar5" if is_rar5 else "-trar")
+        command.append(str(archive_info.file_path))
         try:
             completed = subprocess.run(
                 command,

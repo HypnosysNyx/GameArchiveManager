@@ -4,8 +4,12 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
 
+from analyzer.archive_analyzer import ArchiveAnalyzer
+from analyzer.volume_detector import SplitArchiveDetector
 from organizer.game_content_classifier import GameContentClassifier
 from organizer.models import FinalContentCandidate
+from rules.container_policy import ContainerRolePolicy
+from security.extraction_safety import ExtractionSafetyChecker
 
 
 class DeliveryClassification(str, Enum):
@@ -195,6 +199,118 @@ class DeliveryUnitResolver:
                 target.selection_reason = unit.selection_reason
 
         return expanded, units
+
+    def include_ancestor_content(
+        self,
+        candidates: list[FinalContentCandidate],
+        units: list[DeliveryUnit],
+        owned_paths: set[Path],
+    ) -> None:
+        """Keep user files from earlier stages of a selected execution lineage."""
+        by_archive = {
+            item.source_archive.resolve(): item
+            for item in reversed(candidates)
+            if item.source_archive is not None
+        }
+        technical_paths = owned_paths | {item.physical_root for item in candidates}
+        archive_paths = set(by_archive)
+
+        processed: set[Path] = set()
+        selected = [item for item in candidates if item.is_final_content]
+        for target in selected:
+            lineage = self._lineage(target, by_archive)
+            for index, ancestor in enumerate(lineage[:-1]):
+                if ancestor.is_final_content or ancestor.physical_root in processed:
+                    continue
+                processed.add(ancestor.physical_root)
+                exclusions = self._ancestor_exclusions(
+                    ancestor, technical_paths, archive_paths
+                )
+                if exclusions is None:
+                    ancestor.selection_status = "SUPPRESSED"
+                    ancestor.selection_reason = "TECHNICAL_ANCESTOR_IN_DELIVERY_LINEAGE"
+                    continue
+
+                ancestor.excluded_owned_outputs = sorted(exclusions)
+                ancestor.is_final_content = True
+                ancestor.selection_status = "SELECTED"
+                ancestor.selection_reason = "ANCESTOR_USER_CONTENT"
+                units.append(
+                    self._unit(
+                        lineage[: index + 1],
+                        ancestor,
+                        DeliveryClassification.GENERIC_CONTENT,
+                        ancestor.selection_status,
+                        ancestor.selection_reason,
+                    )
+                )
+
+    @staticmethod
+    def _ancestor_exclusions(
+        ancestor: FinalContentCandidate,
+        technical_paths: set[Path],
+        archive_paths: set[Path],
+    ) -> set[Path] | None:
+        root = ancestor.content_root
+        if root.is_file():
+            if root in archive_paths or not DeliveryUnitResolver._is_user_file(root):
+                return None
+            return set()
+
+        excluded = {path for path in technical_paths if root in path.parents}
+        excluded.update(ancestor.excluded_owned_outputs)
+        volumes = SplitArchiveDetector()
+        for archive in archive_paths:
+            if root in archive.parents and archive not in excluded:
+                excluded.add(archive)
+                volume_set = volumes.detect(archive)
+                if volume_set is not None:
+                    excluded.update(volume_set.volume_files)
+
+        directories: list[Path] = []
+        content_directories: set[Path] = set()
+        pending = [root]
+        while pending:
+            directory = pending.pop()
+            directories.append(directory)
+            for path in directory.iterdir():
+                if path in excluded:
+                    continue
+                if ExtractionSafetyChecker._is_link_or_reparse_point(path):
+                    raise OSError(f"Unsafe path in final content: {path}")
+                if path.is_dir():
+                    pending.append(path)
+                    continue
+
+                if DeliveryUnitResolver._is_user_file(path):
+                    content_directories.add(directory)
+                else:
+                    excluded.add(path)
+
+        for directory in reversed(directories[1:]):
+            # Preserve the relative paths of the user files, dropping empty branches.
+            if directory in content_directories:
+                content_directories.add(directory.parent)
+            else:
+                excluded.add(directory)
+        return excluded if root in content_directories else None
+
+    @staticmethod
+    def _is_user_file(path: Path) -> bool:
+        if (
+            not path.is_file()
+            or ExtractionSafetyChecker._is_link_or_reparse_point(path)
+        ):
+            raise OSError(f"Unsafe path in final content: {path}")
+        with path.open("rb") as source:
+            archive_format = ArchiveAnalyzer._detect_format(
+                source.read(ArchiveAnalyzer.HEADER_SIZE)
+            )
+        return archive_format == "UNKNOWN" or (
+            archive_format == "ZIP"
+            and path.suffix.casefold()
+            in ContainerRolePolicy.ZIP_CONTENT_CONTAINER_EXTENSIONS
+        )
 
     def _lineage(
         self,

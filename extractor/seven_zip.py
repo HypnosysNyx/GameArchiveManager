@@ -1,6 +1,11 @@
 """使用外部 7z.exe 执行一个 ExtractionPlan。"""
 
 import subprocess
+from concurrent.futures import ThreadPoolExecutor, wait
+from dataclasses import dataclass
+from pathlib import Path
+from time import monotonic
+from typing import Callable
 
 from config.settings import Settings
 from cleanup.runtime_tracker import register_created_directory
@@ -8,6 +13,62 @@ from execution.models import ExtractionPlan
 from extractor.extractor_models import ExtractionResult, ExtractionStatus
 from tools.models import ToolName
 from tools.tool_manager import ToolManager
+
+
+@dataclass
+class CancelledExtraction(ExtractionResult):
+    """Carry cancellation through the existing extraction result interface."""
+
+    success: bool = False
+    message: str = "用户取消任务"
+
+
+def run_extraction_command(
+    command: list[str], *, timeout: float, cancelled: Callable[[], bool] | None,
+    input_text: str | None = None, **process_options,
+) -> subprocess.CompletedProcess[str] | None:
+    """Capture tool output and reap the child on cancellation or timeout."""
+    options = {"text": True, "errors": "replace", **process_options}
+    if input_text is not None:
+        options["encoding"] = "utf-8"
+    else:
+        options["stdin"] = subprocess.DEVNULL
+    if cancelled is None:
+        input_option = {"input": input_text} if input_text is not None else {}
+        return subprocess.run(
+            command, capture_output=True, check=False, timeout=timeout,
+            **options, **input_option,
+        )
+    if cancelled():
+        return None
+
+    if input_text is not None:
+        options["stdin"] = subprocess.PIPE
+    with subprocess.Popen(
+        command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options,
+    ) as process, ThreadPoolExecutor(max_workers=1) as pipes:
+        deadline = monotonic() + timeout
+        try:
+            # Keep polling even while Windows is blocked writing to stdin.
+            # communicate also drains stdout and stderr concurrently.
+            communication = pipes.submit(process.communicate, input_text)
+            while not cancelled():
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(command, timeout)
+                done, _ = wait((communication,), timeout=min(0.05, remaining))
+                if done:
+                    stdout, stderr = communication.result()
+                    if cancelled():
+                        return None
+                    return subprocess.CompletedProcess(
+                        command, process.returncode, stdout, stderr
+                    )
+            return None
+        finally:
+            if process.poll() is None:
+                process.kill()
+            process.wait()
 
 
 class SevenZipExtractor:
@@ -33,11 +94,14 @@ class SevenZipExtractor:
         self.tool_manager = tool_manager or ToolManager()
 
     def extract(
-        self, plan: ExtractionPlan, password: str | None = None
+        self, plan: ExtractionPlan, password: str | None = None,
+        cancelled: Callable[[], bool] | None = None,
     ) -> ExtractionResult:
         """执行一个单阶段计划并返回统一结果。"""
         archive = plan.archive_path.expanduser().resolve()
         output = plan.output_path.expanduser().resolve() if plan.output_path else None
+        if cancelled is not None and cancelled():
+            return CancelledExtraction(output_path=output, tool_used=ToolName.SEVEN_ZIP)
         detected_format = plan.detected_format.upper()
 
         if not plan.can_execute:
@@ -124,28 +188,29 @@ class SevenZipExtractor:
             command = [
                 str(tool_info.path),
                 "x",
-                str(archive),
-                f"-o{output}",
-                "-aos",  # 双重保护：不覆盖同名文件。
-                "-y",
             ]
-            run_arguments = {
-                "capture_output": True,
-                "text": True,
-                "errors": "replace",
-                "check": False,
-                "timeout": self.process_timeout_seconds,
-            }
+            type_flag = self._seven_zip_type_flag(
+                archive, detected_format, is_multi_volume=plan.is_multi_volume
+            )
+            if type_flag is not None:
+                command.append(type_flag)
+            command.extend(
+                [
+                    str(archive),
+                    f"-o{output}",
+                    "-aos",  # 双重保护：不覆盖同名文件。
+                    "-y",
+                ]
+            )
             if password is not None:
-                # Let 7-Zip prompt on its redirected standard input instead of
-                # exposing the secret through the process command line.
+                # Keep passwords on stdin and out of the process command line.
                 command.append("-sccUTF-8")
-                run_arguments["input"] = f"{password}\n"
-                run_arguments["encoding"] = "utf-8"
-            else:
-                run_arguments["stdin"] = subprocess.DEVNULL
-
-            completed = subprocess.run(command, **run_arguments)
+            completed = run_extraction_command(
+                command,
+                timeout=self.process_timeout_seconds,
+                cancelled=cancelled,
+                input_text=f"{password}\n" if password is not None else None,
+            )
         except subprocess.TimeoutExpired:
             return ExtractionResult(
                 success=False,
@@ -173,6 +238,8 @@ class SevenZipExtractor:
                 status=ExtractionStatus.FAILED,
             )
 
+        if completed is None:
+            return CancelledExtraction(output_path=output, tool_used=ToolName.SEVEN_ZIP)
         if completed.returncode == 0:
             return ExtractionResult(
                 success=True,
@@ -195,6 +262,8 @@ class SevenZipExtractor:
             message = "压缩包需要密码"
         elif status is ExtractionStatus.WRONG_PASSWORD:
             message = "密码错误"
+        elif "unsupported method" in error_message.casefold():
+            message = "当前 7-Zip 不支持该压缩算法（Linux 请安装官方 7zz 或 7zip-rar）"
         else:
             message = "7-Zip 解压失败"
 
@@ -206,6 +275,30 @@ class SevenZipExtractor:
             tool_used=ToolName.SEVEN_ZIP,
             status=status,
         )
+
+    @staticmethod
+    def _seven_zip_type_flag(
+        archive: Path, detected_format: str, *, is_multi_volume: bool = False
+    ) -> str | None:
+        """Pass explicit -t<format> for disguised extensions (e.g. .mp4 -> 7Z/RAR/ZIP)."""
+        if is_multi_volume:
+            return None
+        expected = f".{detected_format.lower()}"
+        if archive.suffix.casefold() == expected:
+            return None
+        if detected_format == "ZIP":
+            return "-tzip"
+        if detected_format == "7Z":
+            return "-t7z"
+        if detected_format == "RAR":
+            try:
+                with archive.open("rb") as source:
+                    if source.read(8) == b"Rar!\x1a\x07\x01\x00":
+                        return "-trar5"
+            except OSError:
+                pass
+            return "-trar"
+        return None
 
     @staticmethod
     def _classify_error(error_message: str) -> ExtractionStatus:

@@ -50,7 +50,7 @@ def check_entrypoints():
         if "__pycache__" in file.parts:
             continue
         require((file.parts[0] in allowed and file.suffix == ".py")
-                or str(file) in {"main.py", "version.py"},
+                or str(file) in {"main.py", "pan_machine.py", "version.py"},
                 f"Unexpected installed package data: {file}")
     for (_, name), ep in entries.items():
         require(callable(ep.load()), f"Not callable: {name}")
