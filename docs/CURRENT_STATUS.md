@@ -1,6 +1,6 @@
-# Current Status — 0.3.0rc2 Release Candidate
+# Current Status — 0.3.0 Release
 
-2026-12-06 verification: Linux full automated suite 396/396 PASS (0 failures, 0 errors, 65 platform-isolated skips), GitHub Actions Windows Python 3.10/3.12 + Native Ubuntu + CodeQL all PASS, real nested RAR → disguised `.mp4` → encrypted RAR5 auto-unlock with empty-folder password verified PASS using official standalone `7zz` 25.01. Clean Windows 11 VM native desktop GUI and DPAPI remain NOT VERIFIED. Public release details: `docs/RELEASE_NOTES_v0.3.0-rc.2.md`.
+2026-12-06 verification: Linux full automated suite 396/396 PASS (0 failures, 0 errors, 65 platform-isolated skips), GitHub Actions Windows Python 3.10/3.12 + Native Ubuntu + CodeQL all PASS, Windows x64 PySide6 portable ZIP built on GitHub Actions `windows-2022` PASS, real nested RAR → disguised `.mp4` → encrypted RAR5 auto-unlock with empty-folder password verified PASS using official standalone `7zz` 25.01. Note: `clean_windows_11_vm` inherits the historical VM gate; fresh native Windows 11 desktop GUI manual acceptance was not re-run for this release. Public release details: `docs/RELEASE_NOTES_v0.3.0.md`.
 
 Historical 0.3.0rc1, 0.2.0 source-update notes and earlier handoff evidence are retained below.
 
