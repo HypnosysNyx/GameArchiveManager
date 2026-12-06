@@ -287,7 +287,7 @@ class EmbeddedArchiveDetector:
 
     @staticmethod
     def _validate_zip(path: Path, offset: int) -> bool:
-        """Validate a local header and matching central directory/EOCD."""
+        """Validate a local header and matching central directory/EOCD (including ZIP64)."""
         file_size = path.stat().st_size
         with path.open("rb") as source:
             source.seek(offset)
@@ -309,10 +309,48 @@ class EmbeddedArchiveDetector:
                 eocd[4], eocd[5], eocd[6], eocd[7]
             )
             eocd_absolute = file_size - tail_size + eocd_position
-            central_absolute = offset + central_offset
-            if entry_count == 0 or eocd_position + 22 + comment_size > len(tail):
+            if eocd_position + 22 + comment_size > len(tail):
                 return False
-            if central_absolute + central_size > eocd_absolute:
+
+            # Handle ZIP64 archives (>4 GiB or >65535 entries) via ZIP64 EOCD Locator.
+            needs_zip64 = (
+                entry_count == 0xFFFF
+                or central_size == 0xFFFFFFFF
+                or central_offset == 0xFFFFFFFF
+            )
+            upper_bound = eocd_absolute
+            if needs_zip64:
+                locator_abs = eocd_absolute - 20
+                if locator_abs < offset:
+                    return False
+                source.seek(locator_abs)
+                locator = source.read(20)
+                if len(locator) != 20 or not locator.startswith(b"PK\x06\x07"):
+                    return False
+                _, _, zip64_eocd_rel_offset, _ = struct.unpack("<4sLQL", locator)
+                zip64_eocd_abs = offset + zip64_eocd_rel_offset
+                if zip64_eocd_abs < offset or zip64_eocd_abs + 56 > locator_abs:
+                    return False
+                source.seek(zip64_eocd_abs)
+                z64_record = source.read(56)
+                if len(z64_record) != 56 or not z64_record.startswith(b"PK\x06\x06"):
+                    return False
+                z64_fields = struct.unpack("<4sQHHLLQQQQ", z64_record)
+                z64_entry_count = z64_fields[7]
+                z64_central_size = z64_fields[8]
+                z64_central_offset = z64_fields[9]
+                if entry_count == 0xFFFF:
+                    entry_count = z64_entry_count
+                if central_size == 0xFFFFFFFF:
+                    central_size = z64_central_size
+                if central_offset == 0xFFFFFFFF:
+                    central_offset = z64_central_offset
+                upper_bound = zip64_eocd_abs
+
+            central_absolute = offset + central_offset
+            if entry_count == 0 or central_size == 0:
+                return False
+            if central_absolute < offset or central_absolute + central_size > upper_bound:
                 return False
             source.seek(central_absolute)
             return source.read(4) == b"PK\x01\x02"

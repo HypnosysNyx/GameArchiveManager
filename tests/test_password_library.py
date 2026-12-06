@@ -4,22 +4,31 @@ Only temporary fixture values are used; real profile credentials are untouched.
 """
 
 import json
+import sys
 import tempfile
-import tkinter as tk
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 from config.config_loader import ConfigLoader
-from gui.password_library import (
-    PasswordLibraryConflict,
-    PasswordLibraryController,
-    PasswordLibraryDialog,
-)
 from gui.settings_panel import load_form_values, save_form_values
 from password.session_store import PasswordStoreError, SessionPasswordStore
 
+try:
+    import tkinter as tk
+except ImportError:
+    HAS_TKINTER = False
+else:
+    HAS_TKINTER = True
+    from gui.password_library import (
+        PasswordLibraryConflict,
+        PasswordLibraryController,
+        PasswordLibraryDialog,
+    )
 
+
+@unittest.skipUnless(sys.platform == "win32", "Windows-only DPAPI password fixtures")
+@unittest.skipUnless(HAS_TKINTER, "Password library controller module requires tkinter")
 class PasswordLibraryControllerTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -80,6 +89,7 @@ class PasswordLibraryControllerTests(unittest.TestCase):
 
 
 class PasswordLibraryOptionTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "win32", "Windows-only DPAPI password fixture")
     def test_task_executor_passes_auto_try_setting_to_candidate_selection(self):
         from types import SimpleNamespace
         from unittest.mock import Mock
@@ -134,6 +144,7 @@ class PasswordLibraryOptionTests(unittest.TestCase):
             self.assertIsNotNone(save_form_values(config_path, values))
             self.assertIs(json.loads(config_path.read_text(encoding="utf-8"))["save_passwords"], True)
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows-only DPAPI password fixture")
     def test_verified_password_is_saved_only_when_opted_in(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "passwords.json"
@@ -146,6 +157,7 @@ class PasswordLibraryOptionTests(unittest.TestCase):
             self.assertEqual(["verified-and-saved"], SessionPasswordStore(path).passwords())
             self.assertEqual(["verified-and-saved"], auto.verified_passwords())
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows-only DPAPI password fixture")
     def test_saved_and_session_candidates_are_separately_selectable(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "passwords.json"
@@ -161,6 +173,7 @@ class PasswordLibraryOptionTests(unittest.TestCase):
                 [value.password for value in store.candidates(include_saved=True)],
             )
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows-only DPAPI atomic replace")
     def test_persistence_failure_does_not_erase_session_password(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "passwords.json"
@@ -172,7 +185,9 @@ class PasswordLibraryOptionTests(unittest.TestCase):
             self.assertFalse(path.exists())
 
 
+@unittest.skipUnless(HAS_TKINTER, "Legacy password library GUI requires tkinter")
 class PasswordLibraryWindowTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "win32", "Windows-only DPAPI password fixture")
     def test_dialog_controls_fit_narrow_and_wide_windows(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "passwords.json"
@@ -307,6 +322,7 @@ class PasswordLibraryWindowTests(unittest.TestCase):
             finally:
                 root.destroy()
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows-only DPAPI password fixture")
     def test_masked_list_reveal_and_live_search_use_fixture_only(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "passwords.json"

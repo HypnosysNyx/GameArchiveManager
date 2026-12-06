@@ -2,6 +2,7 @@
 
 import tempfile
 import unittest
+import zipfile
 from datetime import datetime
 from pathlib import Path
 
@@ -27,6 +28,57 @@ from tools.models import ToolName
 
 
 class DeliveryUnitRegressionTests(unittest.TestCase):
+    def test_ancestor_notes_deliver_separately_from_selected_game(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            outer = root / "bundle_extracted"
+            docs = outer / "docs"
+            docs.mkdir(parents=True)
+            (docs / "notes.txt").write_bytes(b"outer notes")
+            runtime = docs / "runtime"
+            runtime.mkdir()
+            (runtime / "partial.txt").write_bytes(b"temporary content")
+            archive_only = docs / "archive-only"
+            archive_only.mkdir()
+            with zipfile.ZipFile(archive_only / "payload.dat", "w") as archive:
+                archive.writestr("payload.txt", "other archive")
+
+            outer_archive = root / "bundle.zip"
+            child_archive = outer / "media.jpg"
+            child_archive.write_bytes(b"executed embedded archive")
+            child_output = outer / "media_extracted"
+            game = child_output / "Game"
+            (game / "Game_Data").mkdir(parents=True)
+            (game / "Game.exe").write_bytes(b"MZ")
+            (game / "docs").mkdir()
+            (game / "docs" / "notes.txt").write_bytes(b"game notes")
+
+            previous = root / "bundle" / "docs"
+            previous.mkdir(parents=True)
+            (previous / "notes.txt").write_bytes(b"previous delivery")
+            organizer = OutputOrganizer()
+            organized, candidates = organizer.resolve_and_organize(
+                root,
+                [
+                    ExtractionOutputSource(outer, outer_archive),
+                    ExtractionOutputSource(child_output, child_archive, 1, outer_archive),
+                ],
+                [outer, child_output, runtime],
+            )
+
+            self.assertEqual(
+                {item.final_output_path for item in organized},
+                {root / "bundle_2", root / "Game"},
+            )
+            self.assertEqual(candidates[0].selection_reason, "ANCESTOR_USER_CONTENT")
+            self.assertEqual(
+                list((root / "bundle_2").rglob("*")),
+                [root / "bundle_2" / "docs", root / "bundle_2" / "docs" / "notes.txt"],
+            )
+            self.assertEqual((root / "bundle_2" / "docs" / "notes.txt").read_bytes(), b"outer notes")
+            self.assertEqual((root / "Game" / "docs" / "notes.txt").read_bytes(), b"game notes")
+            self.assertEqual((previous / "notes.txt").read_bytes(), b"previous delivery")
+
     def test_technical_archive_lineage_delivers_one_terminal_generic_root(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -150,7 +202,9 @@ class DeliveryUnitRegressionTests(unittest.TestCase):
             )
             self.assertEqual(len(organized), 1)
             self.assertEqual(organized[0].final_content_root.name, "GameA")
-            self.assertFalse((root / "GameArchive_Output" / "GameB").exists())
+            self.assertEqual(organized[0].final_output_path, root.resolve() / "GameA")
+            self.assertFalse((root / "GameB").exists())
+            self.assertFalse((root / "GameArchive_Output").exists())
 
 
 class FailureDiagnosticRegressionTests(unittest.TestCase):

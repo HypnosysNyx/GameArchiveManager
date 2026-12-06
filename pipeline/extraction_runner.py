@@ -6,7 +6,7 @@ from typing import Callable
 from config.settings import Settings
 from coordinator.extraction_coordinator import ExtractionCoordinator
 from coordinator.models import CoordinatorResult
-from password.models import PasswordCandidate
+from password.models import PasswordCandidate, PasswordSource
 from pipeline.extraction_pipeline import ExtractionPipeline
 from pipeline.models import (
     ArchiveExecutionRecord,
@@ -52,6 +52,7 @@ class ExtractionPipelineRunner:
         progress_callback: Callable[[PipelineProgress], None] | None = None,
         manual_password_callback: ManualPasswordCallback | None = None,
         session_password_store: SessionPasswordStore | None = None,
+        cancelled: Callable[[], bool] | None = None,
     ) -> PipelineResult:
         """从一个初始压缩包开始执行受限的递归解压流程。"""
         max_depth = (
@@ -120,6 +121,8 @@ class ExtractionPipelineRunner:
                     process_arguments["session_password_store"] = (
                         session_password_store
                     )
+                if cancelled is not None:
+                    process_arguments["cancelled"] = cancelled
                 coordinator_result = self.coordinator.process(**process_arguments)
             except (OSError, ValueError) as error:
                 pipeline.steps.append(
@@ -214,6 +217,17 @@ class ExtractionPipelineRunner:
                 f"发现新压缩包: {len(discovered_archives)} 个，"
                 f"来源: {item.archive_path}"
             )
+            if discovered_archives:
+                new_folder_candidates = self._collect_extracted_empty_folder_passwords(
+                    output_path,
+                    discovered_archives,
+                    existing=candidates,
+                )
+                if new_folder_candidates:
+                    candidates.extend(new_folder_candidates)
+                    pipeline.steps.append(
+                        f"从解压目录发现空文件夹密码候选: {len(new_folder_candidates)} 个"
+                    )
             for archive_info in discovered_archives:
                 filter_result = self.platform_filter.check(
                     archive_info.file_path,
@@ -261,7 +275,9 @@ class ExtractionPipelineRunner:
             record.coordinator_result is not None
             and record.coordinator_result.control_action == "CANCEL_TASK"
             for record in execution_records
-        )
+        ) or (cancelled is not None and cancelled())
+        if result.cancelled:
+            result.success = False
         return result
 
     @staticmethod
@@ -287,6 +303,61 @@ class ExtractionPipelineRunner:
                 ),
             )
         )
+
+    @staticmethod
+    def _collect_extracted_empty_folder_passwords(
+        output_path: Path,
+        discovered_archives: list,
+        *,
+        existing: list[PasswordCandidate],
+    ) -> list[PasswordCandidate]:
+        """Collect true empty non-symlink directories beside newly extracted archives."""
+        seen_passwords = {
+            candidate.password for candidate in existing if candidate.password
+        }
+        search_dirs: list[Path] = []
+        seen_dirs: set[Path] = set()
+        for candidate_dir in [
+            output_path,
+            *(archive.file_path.parent for archive in discovered_archives),
+        ]:
+            resolved_dir = candidate_dir.expanduser().resolve()
+            if resolved_dir not in seen_dirs and resolved_dir.is_dir():
+                seen_dirs.add(resolved_dir)
+                search_dirs.append(resolved_dir)
+
+        collected: list[PasswordCandidate] = []
+        for directory in search_dirs:
+            try:
+                children = sorted(
+                    directory.iterdir(),
+                    key=lambda path: (path.name.casefold(), path.name),
+                )
+            except OSError:
+                continue
+            for child in children:
+                try:
+                    if child.is_symlink() or not child.is_dir():
+                        continue
+                    # Reject Windows junctions / reparse points if supported.
+                    if hasattr(child, "is_junction") and child.is_junction():
+                        continue
+                    if any(child.iterdir()):
+                        continue
+                except OSError:
+                    continue
+                password = child.name.strip()
+                if not password or password in seen_passwords:
+                    continue
+                seen_passwords.add(password)
+                collected.append(
+                    PasswordCandidate(
+                        password=password,
+                        source=PasswordSource.FOLDER_NAME,
+                        source_path=child.resolve(),
+                    )
+                )
+        return collected
 
     @staticmethod
     def _create_record(

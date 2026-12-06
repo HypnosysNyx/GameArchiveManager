@@ -3,6 +3,7 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from organizer.models import ExtractionOutputSource
 from organizer.output_organizer import OutputOrganizer
@@ -35,8 +36,9 @@ class OutputOrganizerRootTests(unittest.TestCase):
             self.assertEqual(result.final_content_root, content.resolve())
             self.assertEqual(
                 result.final_output_path,
-                (task / "GameArchive_Output" / "【PC】Hail Dicktator").resolve(),
+                (task / "【PC】Hail Dicktator").resolve(),
             )
+            self.assertFalse((task / "GameArchive_Output").exists())
             self.assertTrue((result.final_output_path / "game.exe").is_file())
 
     def test_normal_archive_removes_only_recorded_output_wrapper(self) -> None:
@@ -52,8 +54,9 @@ class OutputOrganizerRootTests(unittest.TestCase):
             self.assertEqual(result.final_content_root, content.resolve())
             self.assertEqual(
                 result.final_output_path,
-                (task / "GameArchive_Output" / "game_folder").resolve(),
+                (task / "game_folder").resolve(),
             )
+            self.assertFalse((task / "GameArchive_Output").exists())
 
     def test_user_game_data_structure_is_not_recursively_flattened(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -71,8 +74,9 @@ class OutputOrganizerRootTests(unittest.TestCase):
                 (result.final_output_path / "Data" / "asset.bin").is_file()
             )
             self.assertFalse(
-                (task / "GameArchive_Output" / "Data").exists()
+                (task / "Data").exists()
             )
+            self.assertFalse((task / "GameArchive_Output").exists())
 
     def test_multiple_top_level_entries_are_kept_together(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -89,6 +93,28 @@ class OutputOrganizerRootTests(unittest.TestCase):
             self.assertTrue((result.final_output_path / "game.exe").is_file())
             self.assertTrue((result.final_output_path / "Data").is_dir())
             self.assertTrue((result.final_output_path / "README.txt").is_file())
+
+    def test_same_size_copy_tampering_fails_delivery_verification(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            task = Path(temp_dir)
+            physical = task / "archive_extracted"
+            physical.mkdir()
+            payload = physical / "note.txt"
+            payload.write_bytes(b"original")
+            organizer = OutputOrganizer()
+            copy_candidate = organizer._copy_candidate
+
+            def corrupt_copy(candidate, destination):
+                copy_candidate(candidate, destination)
+                (destination / payload.name).write_bytes(b"tampered")
+
+            with patch.object(organizer, "_copy_candidate", side_effect=corrupt_copy):
+                with self.assertRaisesRegex(OSError, "^Final output verification failed$"):
+                    organizer.organize_with_details(
+                        task, [ExtractionOutputSource(physical, task / "archive.zip")]
+                    )
+
+            self.assertEqual(payload.read_bytes(), b"original")
 
     def test_repeat_run_uses_unique_final_content_name(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

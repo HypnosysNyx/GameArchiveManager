@@ -28,9 +28,12 @@ class PasswordStoreError(OSError):
 class SessionPasswordStore:
     """Keep session-verified passwords separate from the local password library."""
 
-    def __init__(self, path: str | Path | None = None, *, persist_verified: bool = False) -> None:
+    def __init__(
+        self, path: str | Path | None = None, *,
+        persist_verified: bool = False, defer_load: bool = False,
+    ) -> None:
         self.path = Path(path) if path is not None else user_data_directory() / "passwords.json"
-        self._saved_passwords = self._load()
+        self._saved_passwords: list[str] | None = None if defer_load else self._load()
         self._verified_passwords: list[str] = []
         self.persist_verified = bool(persist_verified)
         self.last_persistence_error: str | None = None
@@ -42,7 +45,7 @@ class SessionPasswordStore:
         if password not in self._verified_passwords:
             self._verified_passwords.append(password)
         should_persist = self.persist_verified if persist is None else persist
-        if not should_persist or password in self._saved_passwords:
+        if not should_persist:
             return
         try:
             # Re-read before append so a recently edited local library is not
@@ -64,7 +67,11 @@ class SessionPasswordStore:
 
     def passwords(self) -> list[str]:
         """Return a copy for the local settings editor."""
+        if self._saved_passwords is None:
+            self._saved_passwords = self._load()
         return self._saved_passwords.copy()
+
+    saved_passwords = passwords
 
     def replace(self, passwords: list[str]) -> None:
         """Persist a new library, updating memory only after the write succeeds."""
@@ -72,15 +79,20 @@ class SessionPasswordStore:
         self._write(updated)
         self._saved_passwords = updated
 
+    replace_saved = replace
+
     def save(self) -> None:
         """Persist the current library without changing the verified session list."""
-        self._write(self._saved_passwords)
+        self._write(self.passwords())
 
     def _write(self, passwords: list[str]) -> None:
         """Write encrypted bytes to a sibling temp file, then atomically replace."""
         if sys.platform.startswith("linux"):
             self._write_linux(passwords)
             return
+        # Validate an existing DPAPI library before replacing it, including
+        # when the first operation on a deferred store is a write.
+        self._load()
         try:
             protected = self._protect(json.dumps(passwords, ensure_ascii=False).encode("utf-8"))
         except OSError as error:
@@ -125,8 +137,8 @@ class SessionPasswordStore:
             raw = self.path.read_text(encoding="utf-8")
         except FileNotFoundError:
             return []
-        except (OSError, UnicodeError) as error:
-            raise PasswordStoreError("无法读取本机密码库，请检查文件权限或存储状态。") from error
+        except (OSError, UnicodeError):
+            raise PasswordStoreError("无法读取本机密码库，请检查文件权限或存储状态。") from None
 
         try:
             data = json.loads(raw)
@@ -139,10 +151,10 @@ class SessionPasswordStore:
             passwords = json.loads(self._unprotect(encrypted).decode("utf-8"))
             if not isinstance(passwords, list) or any(not isinstance(value, str) for value in passwords):
                 raise ValueError("invalid password library payload")
-        except (OSError, ValueError, TypeError, UnicodeError, binascii.Error) as error:
+        except (OSError, ValueError, TypeError, UnicodeError, binascii.Error):
             raise PasswordStoreError(
                 "本机密码库文件损坏，或无法由当前 Windows 用户解密；不会把它当作空密码库。"
-            ) from error
+            ) from None
 
         return list(dict.fromkeys(password for password in passwords if password))
 
@@ -289,7 +301,7 @@ class SessionPasswordStore:
                 source=PasswordSource.USER_INPUT,
                 priority=1,
             )
-            for password in (self._saved_passwords if include_saved else [])
+            for password in (self.passwords() if include_saved else [])
             if password not in session_passwords
         ]
 

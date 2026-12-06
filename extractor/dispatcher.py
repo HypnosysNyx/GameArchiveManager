@@ -1,12 +1,12 @@
 """根据 ExtractionPlan 选择对应的外部工具执行器。"""
 
-from typing import Protocol
+from typing import Callable, Protocol
 
 from config.settings import Settings
 from execution.models import ExtractionPlan
 from extractor.extractor_models import ExtractionResult, ExtractionStatus
 from extractor.lz4 import Lz4Extractor
-from extractor.seven_zip import SevenZipExtractor
+from extractor.seven_zip import CancelledExtraction, SevenZipExtractor
 from extractor.winrar import WinRarExtractor
 from tools.models import ToolName
 from tools.tool_manager import ToolManager
@@ -16,7 +16,8 @@ class ExtractorAdapter(Protocol):
     """所有工具适配器共同遵循的最小接口。"""
 
     def extract(
-        self, plan: ExtractionPlan, password: str | None = None
+        self, plan: ExtractionPlan, password: str | None = None,
+        cancelled: Callable[[], bool] | None = None,
     ) -> ExtractionResult:
         ...
 
@@ -47,10 +48,13 @@ class ExtractorDispatcher:
         }
 
     def extract(
-        self, plan: ExtractionPlan, password: str | None = None
+        self, plan: ExtractionPlan, password: str | None = None,
+        cancelled: Callable[[], bool] | None = None,
     ) -> ExtractionResult:
         """选择并调用计划指定的执行器。"""
         selected_tool = plan.selected_tool
+        if cancelled is not None and cancelled():
+            return CancelledExtraction(output_path=plan.output_path, tool_used=selected_tool)
         if selected_tool is None:
             return ExtractionResult(
                 success=False,
@@ -70,6 +74,8 @@ class ExtractorDispatcher:
                 tool_used=selected_tool,
                 status=ExtractionStatus.TOOL_NOT_FOUND,
             )
+        if cancelled is not None:
+            return extractor.extract(plan, password=password, cancelled=cancelled)
         return extractor.extract(plan, password=password)
 
     def register(

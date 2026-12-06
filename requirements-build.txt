@@ -1,1 +1,2 @@
 pyinstaller==6.21.0
+PySide6==6.12.1

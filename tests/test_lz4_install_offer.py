@@ -1,6 +1,7 @@
 """Focused coverage for the opt-in LZ4 installer offer."""
 
 import io
+import sys
 import tempfile
 import unittest
 import zipfile
@@ -23,6 +24,7 @@ class Lz4InstallOfferTests(unittest.TestCase):
         prompt.assert_not_called()
         manager.install_lz4.assert_not_called()
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows-only LZ4 download prompt")
     def test_only_y_starts_download(self):
         manager = MagicMock()
         manager.get_tool_status.return_value = ToolInfo(tool_name=ToolName.LZ4)
@@ -31,6 +33,7 @@ class Lz4InstallOfferTests(unittest.TestCase):
             self.assertTrue(main.offer_lz4_install(manager))
         manager.install_lz4.assert_called_once_with()
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows-only LZ4 download prompt")
     def test_other_input_does_not_start_download(self):
         manager = MagicMock()
         manager.get_tool_status.return_value = ToolInfo(tool_name=ToolName.LZ4)
@@ -38,6 +41,7 @@ class Lz4InstallOfferTests(unittest.TestCase):
             self.assertFalse(main.offer_lz4_install(manager))
         manager.install_lz4.assert_not_called()
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows-only lz4.exe installer")
     def test_installer_extracts_only_lz4_exe_from_official_release(self):
         archive_bytes = io.BytesIO()
         with zipfile.ZipFile(archive_bytes, "w") as archive:
@@ -98,6 +102,7 @@ class Lz4InstallOfferTests(unittest.TestCase):
             ],
         )
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows-only lz4.exe installer")
     def test_installer_rejects_non_github_release_host_without_writing_file(self):
         class Response(io.BytesIO):
             def __init__(self, content, url):

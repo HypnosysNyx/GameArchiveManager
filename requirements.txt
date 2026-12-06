@@ -1,2 +1,4 @@
-# Runtime dependencies: Python standard library only.
+# CLI runtime requires Python standard library only.
+# Modern Fluent desktop GUI dependency:
+PySide6>=6.7
 # Build-only dependency is listed separately in requirements-build.txt.

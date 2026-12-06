@@ -1,11 +1,14 @@
 """Find verified archives while keeping initial and pipeline scans distinct."""
 
+import errno
 import os
+import stat
 from enum import Enum
 from pathlib import Path
 
 from analyzer.archive_analyzer import ArchiveAnalyzer
 from analyzer.models import ArchiveInfo
+from analyzer.volume_detector import SplitArchiveDetector
 from rules.container_policy import (
     ContainerRoleDecision,
     ContainerRolePolicy,
@@ -18,6 +21,11 @@ from scanner.initial_scan_boundary import (
     InitialScanSpaceResolver,
 )
 from scanner.scanner import Scanner
+
+
+_AnalysisFingerprint = tuple[
+    tuple[int, ...], tuple[tuple[str, str, tuple[int, ...]], ...]
+]
 
 
 class ArchiveScanMode(str, Enum):
@@ -47,7 +55,7 @@ class ArchiveFinder:
         self.container_role_policy = container_role_policy or ContainerRolePolicy()
         self.last_scan_diagnostics = InitialScanDiagnostics()
         self.last_container_role_decisions: list[ContainerRoleDecision] = []
-        self._analysis_cache: dict[Path, tuple[tuple[int, ...], ArchiveInfo]] = {}
+        self._analysis_cache: dict[Path, tuple[_AnalysisFingerprint, ArchiveInfo]] = {}
 
     def find(
         self,
@@ -195,20 +203,75 @@ class ArchiveFinder:
         return [archive_info]
 
     def _analyze(self, path: Path) -> ArchiveInfo:
-        """Reuse analysis only while the same path still identifies the same file."""
-        before = path.stat()
-        fingerprint = Scanner._stat_fingerprint(before)
+        """Reuse analysis while the file and its possible volume set are unchanged."""
+        fingerprint = self._analysis_fingerprint(path)
         cached = self._analysis_cache.get(path)
         if cached is not None and cached[0] == fingerprint:
             return cached[1]
 
         archive_info = self.analyzer.analyze(path)
-        after_fingerprint = Scanner._stat_fingerprint(path.stat())
+        after_fingerprint = self._analysis_fingerprint(path)
         if after_fingerprint == fingerprint:
             self._analysis_cache[path] = (fingerprint, archive_info)
         else:
             self._analysis_cache.pop(path, None)
         return archive_info
+
+    @staticmethod
+    def _analysis_fingerprint(path: Path) -> _AnalysisFingerprint:
+        file_stat = path.lstat()
+        if stat.S_ISLNK(file_stat.st_mode):
+            file_stat = path.stat()
+            path = path.resolve()
+        file_fingerprint = Scanner._stat_fingerprint(file_stat)
+
+        detector = SplitArchiveDetector
+        for pattern in (
+            detector.NUMBERED_PATTERN,
+            detector.DISGUISED_NUMBERED_PATTERN,
+            detector.PART_RAR_PATTERN,
+            detector.OLD_RAR_PATTERN,
+        ):
+            if match := pattern.match(path.name):
+                base = match.group("base").casefold()
+                break
+        else:
+            if path.suffix.casefold() != ".rar":
+                return file_fingerprint, ()
+            # A standalone .rar can become the first volume when .r00 appears.
+            pattern = detector.OLD_RAR_PATTERN
+            base = path.stem.casefold()
+
+        siblings = []
+        with os.scandir(path.parent) as entries:
+            for entry in entries:
+                match = pattern.match(entry.name)
+                same_group = (
+                    match is not None and match.group("base").casefold() == base
+                )
+                old_rar_entry = (
+                    pattern is detector.OLD_RAR_PATTERN
+                    and entry.name.casefold() == f"{base}.rar"
+                )
+                if entry.name == path.name or not (same_group or old_rar_entry):
+                    continue
+                try:
+                    sibling_stat = entry.stat()
+                    if not stat.S_ISREG(sibling_stat.st_mode):
+                        continue
+                    link_target = (
+                        os.path.realpath(entry.path, strict=True)
+                        if entry.is_symlink()
+                        else ""
+                    )
+                except OSError as error:
+                    if error.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+                        continue
+                    raise
+                siblings.append(
+                    (entry.name, link_target, Scanner._stat_fingerprint(sibling_stat))
+                )
+        return file_fingerprint, tuple(sorted(siblings))
 
     @classmethod
     def _is_confirmed_archive(cls, archive_info: ArchiveInfo) -> bool:

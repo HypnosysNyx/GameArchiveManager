@@ -1,6 +1,7 @@
 """Application service for execution, reporting, cleanup, and history."""
 
 from datetime import datetime
+import errno
 import inspect
 from pathlib import Path
 from time import perf_counter
@@ -74,7 +75,8 @@ class GameArchiveService:
             default_history_file()
         )
         self.session_password_store = SessionPasswordStore(
-            persist_verified=self.settings.save_passwords
+            persist_verified=self.settings.save_passwords,
+            defer_load=not (self.settings.save_passwords or self.settings.auto_try_password),
         )
         self.tool_manager = self._create_tool_manager()
         self.task_executor = task_executor or self._create_task_executor(
@@ -103,8 +105,15 @@ class GameArchiveService:
         process_all_inputs: bool = False,
         content_selection_callback=None,
         manual_password_callback: ManualPasswordCallback | None = None,
+        cancelled: Callable[[], bool] | None = None,
     ) -> TaskReport:
         """Execute one task and apply run-owned temporary-directory rules."""
+        store = getattr(self, "session_password_store", None)
+        if store is not None:
+            if self.settings.save_passwords or self.settings.auto_try_password:
+                store.passwords()
+            store.persist_verified = self.settings.save_passwords
+
         requested_path = Path(task_path).expanduser()
         if requested_path.is_file():
             task = Task(
@@ -156,6 +165,8 @@ class GameArchiveService:
                     arguments["manual_password_callback"] = (
                         active_password_callback
                     )
+                if cancelled is not None:
+                    arguments["cancelled"] = cancelled
                 game_logger.info("执行开始")
                 failure_stage = "ANALYSIS"
                 with activate_directory_tracker(tracker):
@@ -169,19 +180,20 @@ class GameArchiveService:
                 report = self.report_generator.generate(
                     execution_result, execution_time=execution_time
                 )
-                output_sources = self._extraction_output_sources(
-                    execution_result, tracker
+                output_sources = (
+                    [] if execution_result.cancelled
+                    else self._extraction_output_sources(execution_result, tracker)
                 )
                 failure_stage = "DELIVERY"
                 output_roots, final_candidates = (
                     self.output_organizer.resolve_and_organize(
-                    task.task_path,
-                    output_sources,
-                    tracker.owned_directories(),
-                    selection_callback=(
-                        content_selection_callback
-                        or self.content_selection_callback
-                    ),
+                        task.task_path,
+                        output_sources,
+                        tracker.owned_directories(),
+                        selection_callback=(
+                            content_selection_callback
+                            or self.content_selection_callback
+                        ),
                     )
                 )
                 report.output_roots = output_roots
@@ -235,22 +247,15 @@ class GameArchiveService:
                             execution_result,
                             game_logger,
                             preserve_content_paths=unresolved_content_paths,
+                            protected_output_paths=report.output_paths,
                         )
                 else:
+                    reason = "TASK_CANCELLED" if execution_result.cancelled else "TASK_FAILED"
                     residuals = self._orphaned_directories(
-                        tracker, "ORPHANED_TEMP: TASK_FAILED"
+                        tracker, f"ORPHANED_TEMP: {reason}"
                     )
                 report.residual_internal_directories = residuals
                 self._append_residual_summary(report)
-                failure_stage = "HISTORY"
-                self._save_history(
-                    task,
-                    report,
-                    task.status is TaskStatus.COMPLETED,
-                    datetime.now().astimezone(),
-                )
-                game_logger.info("历史保存成功")
-                return report
             except (Exception, KeyboardInterrupt) as error:
                 task.status = TaskStatus.FAILED
                 normalized_stage = failure_stage.upper()
@@ -258,6 +263,12 @@ class GameArchiveService:
                     failure_reason = (
                         f"任务在 {failure_stage} 阶段被中断，内部目录已安全保留。"
                     )
+                elif (
+                    failure_stage == "DELIVERY"
+                    and isinstance(error, OSError)
+                    and error.errno == errno.ENOSPC
+                ):
+                    failure_reason = "磁盘空间不足，无法交付内容，内部目录已安全保留。"
                 elif any(
                     marker in normalized_stage
                     for marker in ("VERIFY", "VALIDAT", "CHECK")
@@ -309,18 +320,16 @@ class GameArchiveService:
                     f"stage={failure_stage}; type={type(error).__name__}; "
                     f"reason={failure_reason}"
                 )
-                try:
-                    self._save_history(
-                        task,
-                        report,
-                        False,
-                        datetime.now().astimezone(),
-                    )
-                except Exception as history_error:
-                    game_logger.error(
-                        f"History exception: {type(history_error).__name__}"
-                    )
-                return report
+
+            try:
+                self._save_history(task, report, datetime.now().astimezone())
+            except (Exception, KeyboardInterrupt) as error:
+                warning = f"历史保存失败（{type(error).__name__}）。"
+                game_logger.warning(warning)
+                report.summary += f" {warning}"
+            else:
+                game_logger.info("历史保存成功")
+            return report
 
     @staticmethod
     def _accepts_progress_callback(execute: Callable) -> bool:
@@ -402,6 +411,7 @@ class GameArchiveService:
         execution_result,
         game_logger: GameLogger,
         preserve_content_paths: list[Path] | None = None,
+        protected_output_paths: list[Path] | None = None,
     ) -> list[ResidualInternalDirectory]:
         owned_paths = tracker.top_level_directories()
         if not owned_paths:
@@ -428,11 +438,16 @@ class GameArchiveService:
                 input_archives.append(archive_info.file_path)
                 input_archives.extend(archive_info.volume_files)
         final_root = Path(task_path).expanduser().resolve() / "GameArchive_Output"
+        protected = [final_root]
+        for output_path in protected_output_paths or []:
+            resolved_out = Path(output_path).expanduser().resolve()
+            if resolved_out not in protected:
+                protected.append(resolved_out)
         manager = CleanupManager(
             task_output_directory=task_path,
             task_root=task_path,
             input_archives=input_archives,
-            protected_paths=[final_root],
+            protected_paths=protected,
         )
         candidates = manager.authorize_owned(
             cleanup_paths, reason="RUN_TEMP_COMPLETED"
@@ -528,7 +543,6 @@ class GameArchiveService:
         self,
         task: Task,
         report: TaskReport,
-        success: bool,
         completed_time: datetime,
     ) -> None:
         self.history_storage.save(
@@ -538,7 +552,9 @@ class GameArchiveService:
                 status=task.status,
                 created_time=task.created_time,
                 completed_time=completed_time,
-                success=success,
+                success=(
+                    task.status is TaskStatus.COMPLETED and report.failed_count == 0
+                ),
                 summary=report.summary,
                 app_version=report.app_version,
                 build_type=report.build_type,
@@ -691,6 +707,7 @@ class GameArchiveService:
             strategy=ExecutionStrategy(settings=self.settings),
             dispatcher=dispatcher,
             extraction_safety_checker=ExtractionSafetyChecker(self.settings),
+            settings=self.settings,
         )
         relationship_resolver = InputArchiveRelationshipResolver(
             settings=self.settings,

@@ -1,53 +1,35 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""Reproducible Windows onedir build; external archive tools are excluded."""
+"""Build the PySide6 desktop and console entry points as one onedir package."""
 
-from version import APP_NAME, APP_VERSION, BUILD_TYPE
+from pathlib import Path
+from runpy import run_path
+
+from PyInstaller.utils.hooks.qt import pyside6_library_info
+from PyInstaller.utils.hooks.tcl_tk import tcltk_info
 
 
-if BUILD_TYPE not in ("Release", "Release Candidate"):
-    raise RuntimeError("Official build requires BUILD_TYPE='Release'")
+source = Path(SPECPATH)
+version = run_path(str(source / "version.py"))
+if version["BUILD_TYPE"] not in ("Release", "Release Candidate"):
+    raise RuntimeError("Official build requires a release or release candidate")
+if not pyside6_library_info.version or not tcltk_info.available:
+    raise RuntimeError("Building the desktop app requires both PySide6 and Tcl/Tk")
+if not (source / "pan_machine.py").is_file():
+    raise RuntimeError("Machine CLI source is missing")
 
-release_directory = f"{APP_NAME}-{APP_VERSION}"
+app_name = version["APP_NAME"]
+release_directory = globals().get("release_directory", f"{app_name}-{version['APP_VERSION']}")
+gui_entry = source / "gui_launcher.py"
+if not gui_entry.is_file():
+    gui_entry = source / "gui" / "qt_app.py"
 
-a = Analysis(
-    ["main.py"],
-    pathex=[],
-    binaries=[],
-    datas=[],
-    hiddenimports=[],
-    hookspath=[],
-    hooksconfig={},
-    runtime_hooks=[],
-    excludes=[],
-    noarchive=False,
-    optimize=0,
-)
-pyz = PYZ(a.pure)
-
-exe = EXE(
-    pyz,
-    a.scripts,
-    [],
-    exclude_binaries=True,
-    name=APP_NAME,
-    debug=False,
-    bootloader_ignore_signals=False,
-    strip=False,
-    upx=True,
-    console=True,
-    disable_windowed_traceback=False,
-    argv_emulation=False,
-    target_arch=None,
-    codesign_identity=None,
-    entitlements_file=None,
-)
-
-coll = COLLECT(
-    exe,
-    a.binaries,
-    a.datas,
-    strip=False,
-    upx=True,
-    upx_exclude=[],
-    name=release_directory,
-)
+# PyInstaller's Qt hooks collect runtime libraries and platform plugins for the
+# imported PySide6 modules. External archive programs stay outside the bundle.
+gui = Analysis([str(gui_entry)], pathex=[str(source)], binaries=[], datas=[], hiddenimports=[])
+cli = Analysis([str(source / "main.py")], pathex=[str(source)], binaries=[], datas=[], hiddenimports=[])
+gui_exe = EXE(PYZ(gui.pure), gui.scripts, [], exclude_binaries=True,
+              name=app_name, console=False, debug=False, strip=False, upx=False)
+cli_exe = EXE(PYZ(cli.pure), cli.scripts, [], exclude_binaries=True,
+              name=f"{app_name}-CLI", console=True, debug=False, strip=False, upx=False)
+COLLECT(gui_exe, cli_exe, gui.binaries, cli.binaries, gui.datas, cli.datas,
+        name=release_directory, strip=False, upx=False)

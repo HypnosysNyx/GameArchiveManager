@@ -332,7 +332,7 @@ class BetaIntegrationTest(unittest.TestCase):
             # removed only after the final user output has been organized.
             self.assertFalse(first_internal.exists())
             self.assertFalse(second_internal.exists())
-            final_root = task_root.resolve() / "GameArchive_Output"
+            final_root = task_root.resolve()
             self.assertEqual(
                 first_report.output_paths,
                 [final_root / "game"],

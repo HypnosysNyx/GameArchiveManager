@@ -11,6 +11,9 @@ license = "MIT"
 license-files = ["LICENSE"]
 dependencies = []
 
+[project.optional-dependencies]
+gui = ["PySide6>=6.7"]
+
 [project.scripts]
 game-archive-manager = "main:main"
 
@@ -18,7 +21,7 @@ game-archive-manager = "main:main"
 game-archive-manager-gui = "gui.app:main"
 
 [tool.setuptools]
-py-modules = ["main", "version"]
+py-modules = ["main", "pan_machine", "version"]
 include-package-data = false
 
 [tool.setuptools.dynamic]

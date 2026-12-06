@@ -1,5 +1,6 @@
 """Consent and installer-selection tests for the optional 7-Zip install."""
 
+import sys
 import unittest
 from io import BytesIO, StringIO, TextIOWrapper
 from pathlib import Path
@@ -31,6 +32,7 @@ class SevenZipInstallOfferTests(unittest.TestCase):
         prompt.assert_not_called()
         manager.install_seven_zip.assert_not_called()
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows-only 7-Zip install prompt")
     def test_declining_does_not_invoke_installer(self):
         manager = Mock()
         manager.get_tool_status.return_value = seven_zip_info(verified=False)
@@ -43,6 +45,7 @@ class SevenZipInstallOfferTests(unittest.TestCase):
 
         manager.install_seven_zip.assert_not_called()
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows-only 7-Zip install prompt")
     def test_accepting_invokes_installer(self):
         manager = Mock()
         manager.get_tool_status.return_value = seven_zip_info(verified=False)
@@ -56,6 +59,7 @@ class SevenZipInstallOfferTests(unittest.TestCase):
 
         manager.install_seven_zip.assert_called_once_with()
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows-only 7-Zip install offer")
     def test_missing_seven_zip_in_tool_status_offers_install(self):
         service = Mock(settings=Settings())
         service.tool_manager.get_tool_status.side_effect = lambda name: seven_zip_info(
@@ -68,6 +72,7 @@ class SevenZipInstallOfferTests(unittest.TestCase):
 
         service.tool_manager.install_seven_zip.assert_called_once_with()
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows-only 7-Zip winget installer")
     def test_installer_prefers_winget(self):
         manager = ToolManager(settings=Settings())
         with (
@@ -82,6 +87,7 @@ class SevenZipInstallOfferTests(unittest.TestCase):
         self.assertEqual(run.call_args.args[0], manager.WINGET_INSTALL_COMMAND)
         download.assert_not_called()
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows-only 7-Zip installer download")
     def test_installer_downloads_when_winget_fails(self):
         manager = ToolManager(settings=Settings())
         with (
@@ -94,6 +100,7 @@ class SevenZipInstallOfferTests(unittest.TestCase):
 
         download.assert_called_once_with()
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows-only 7-Zip installer download")
     def test_installer_downloads_only_when_winget_is_unavailable(self):
         manager = ToolManager(settings=Settings())
         with (

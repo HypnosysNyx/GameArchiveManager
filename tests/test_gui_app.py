@@ -1,7 +1,15 @@
 import unittest
 
+try:
+    import tkinter as tk
+except ImportError:
+    HAS_TKINTER = False
+else:
+    HAS_TKINTER = True
+
 
 class GuiAppImportTests(unittest.TestCase):
+    @unittest.skipUnless(HAS_TKINTER, "Legacy GUI requires tkinter")
     def test_module_imports_without_a_display(self):
         import gui.app
 
@@ -13,9 +21,9 @@ class GuiAppImportTests(unittest.TestCase):
         for choice in ("auto", "light", "dark"):
             self.assertIn(resolved_appearance(choice), {"light", "dark"})
 
+    @unittest.skipUnless(HAS_TKINTER, "Legacy GUI requires tkinter")
     def test_main_window_has_a_standalone_password_library_entry(self):
         import tempfile
-        import tkinter as tk
         from pathlib import Path
         from unittest.mock import patch
 
@@ -48,9 +56,9 @@ class GuiAppImportTests(unittest.TestCase):
                 else:
                     root.destroy()
 
+    @unittest.skipUnless(HAS_TKINTER, "Legacy GUI requires tkinter")
     def test_main_dashboard_is_compact_and_keeps_actions_and_stages_visible(self):
         import tempfile
-        import tkinter as tk
         from pathlib import Path
         from unittest.mock import patch
 
@@ -90,7 +98,7 @@ class GuiAppImportTests(unittest.TestCase):
                     app._update_phase_scrollregion()
                     root.update_idletasks()
                     self.assertFalse(app.phase_scrollbar.winfo_ismapped())
-                    app.path_value.set(r"C:\Temp\SampleGame.zip")
+                    app.path_value.set(str(Path(folder) / "SampleGame.zip"))
                     root.update_idletasks()
                     self.assertEqual("SampleGame.zip", app.selected_name_value.get())
                     self.assertIn("ZIP", app.input_kind_value.get())
@@ -107,6 +115,7 @@ class GuiAppImportTests(unittest.TestCase):
                 else:
                     root.destroy()
 
+    @unittest.skipUnless(HAS_TKINTER, "Legacy GUI requires tkinter")
     def test_bad_password_library_shows_error_instead_of_opening_empty_editor(self):
         from pathlib import Path
         from unittest.mock import Mock, patch

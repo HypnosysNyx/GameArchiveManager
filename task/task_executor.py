@@ -81,10 +81,21 @@ class TaskExecutor:
         max_password_attempts: int | None = None,
         progress_callback: Callable[[PipelineProgress], None] | None = None,
         manual_password_callback: ManualPasswordCallback | None = None,
+        cancelled: Callable[[], bool] | None = None,
     ) -> TaskExecutionResult:
         """分析任务目录，并对每个初始压缩包执行有限递归流程。"""
         task.status = TaskStatus.CREATED
         task.error_message = ""
+        if cancelled is not None and cancelled():
+            task.status = TaskStatus.CANCELLED
+            task.error_message = "用户取消任务"
+            return TaskExecutionResult(
+                task_id=task.task_id,
+                task_path=task.task_path,
+                success=False,
+                error_message=task.error_message,
+                cancelled=True,
+            )
         max_password_attempts = (
             self.settings.max_password_attempts
             if max_password_attempts is None
@@ -118,6 +129,19 @@ class TaskExecutor:
                 success=False,
                 analysis_result=analysis,
                 error_message=analysis.error_message,
+            )
+
+        if not analysis.archive_results and (
+            task.explicit_archive_path is not None or task.task_path.is_file()
+        ):
+            task.status = TaskStatus.FAILED
+            task.error_message = "未发现可处理的压缩包"
+            return TaskExecutionResult(
+                task_id=task.task_id,
+                task_path=task.task_path,
+                success=False,
+                analysis_result=analysis,
+                error_message=task.error_message,
             )
 
         processable_initial_archives = [
@@ -169,7 +193,7 @@ class TaskExecutor:
         coordinator_results: list[CoordinatorResult] = []
         pipeline_results: list[PipelineResult] = []
         skipped_archives: list[SkippedArchiveResult] = []
-        cancelled = False
+        was_cancelled = False
         password_candidates: list[PasswordCandidate] = (
             analysis.password_candidates.copy()
         )
@@ -213,6 +237,8 @@ class TaskExecutor:
                     )
                 if progress_callback is not None:
                     run_arguments["progress_callback"] = progress_callback
+                if cancelled is not None:
+                    run_arguments["cancelled"] = cancelled
                 pipeline_result = self.pipeline_runner.run(**run_arguments)
             except Exception as error:
                 task.status = TaskStatus.FAILED
@@ -225,9 +251,10 @@ class TaskExecutor:
                 if record.coordinator_result is not None
             )
             if pipeline_result.cancelled:
-                cancelled = True
+                was_cancelled = True
                 break
 
+        was_cancelled = was_cancelled or (cancelled is not None and cancelled())
         failed_count = sum(not result.success for result in pipeline_results)
         error_message = ""
         if failed_count:
@@ -238,7 +265,7 @@ class TaskExecutor:
         task.error_message = error_message
 
         successful_count = len(pipeline_results) - failed_count
-        if cancelled:
+        if was_cancelled:
             task.status = TaskStatus.CANCELLED
             error_message = "用户取消任务"
             task.error_message = error_message
@@ -250,7 +277,7 @@ class TaskExecutor:
         return TaskExecutionResult(
             task_id=task.task_id,
             task_path=task.task_path,
-            success=failed_count == 0 and not cancelled,
+            success=failed_count == 0 and not was_cancelled,
             analysis_result=analysis,
             coordinator_results=coordinator_results,
             skipped_archives=skipped_archives,
@@ -259,7 +286,7 @@ class TaskExecutor:
             suppressed_redundant_inputs=(
                 analysis.suppressed_redundant_inputs.copy()
             ),
-            cancelled=cancelled,
+            cancelled=was_cancelled,
         )
 
     @staticmethod
