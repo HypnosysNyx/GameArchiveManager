@@ -435,7 +435,7 @@ def run_request(args, source, output, result, inputs, on_progress):
     if args.verify_ffprobe:
         options["verify_ffprobe"] = True
     if args.auto_empty_folder_passwords is not None:
-        options["auto_empty_folder_passwords"] = args.auto_empty_folder_passwords
+        options["auto_empty_folder_passwords"] = True if args.auto_empty_folder_passwords else False
     if options:
         request["options"] = options
     if result_exists:

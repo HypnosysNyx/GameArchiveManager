@@ -47,7 +47,7 @@ class StegoTests(unittest.TestCase):
     def setUp(self) -> None:
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.root = Path(directory.name)
+        self.root = Path(directory.name).resolve()
         self.cover = self.root / "cover.png"
         self.output = self.root / "restored"
 
@@ -170,7 +170,7 @@ class CrossDirectorySplitTests(unittest.TestCase):
     def setUp(self) -> None:
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.root = Path(directory.name)
+        self.root = Path(directory.name).resolve()
         self.task = self.root / "task"
         for name in ["1", "2"]:
             (self.task / name).mkdir(parents=True)
