@@ -5,6 +5,7 @@ import subprocess
 from pathlib import Path
 from typing import Callable
 
+from application.error_classification import classify_outcome
 from config.settings import Settings
 from cleanup.runtime_tracker import register_created_directory
 from execution.models import ExtractionPlan
@@ -109,6 +110,7 @@ class WinRarExtractor:
                 error=f"超过 {self.process_timeout_seconds} 秒",
                 tool_used=ToolName.WINRAR,
                 status=ExtractionStatus.FAILED,
+                error_reason_code="timeout",
             )
         except FileNotFoundError as error:
             return ExtractionResult(
@@ -127,6 +129,7 @@ class WinRarExtractor:
                 error=str(error),
                 tool_used=ToolName.WINRAR,
                 status=ExtractionStatus.FAILED,
+                error_reason_code=classify_outcome(error=error).reason_code,
             )
 
         if completed is None:
@@ -158,6 +161,9 @@ class WinRarExtractor:
             error=error_message or f"WinRAR 退出代码: {completed.returncode}",
             tool_used=ToolName.WINRAR,
             status=status,
+            error_reason_code=classify_outcome(
+                code=status.value, message=error_message, tool_exit_code=completed.returncode,
+            ).reason_code,
         )
 
     @staticmethod

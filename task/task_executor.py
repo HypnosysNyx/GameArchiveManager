@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
+from analyzer.stego_detector import detect_stego_container
 from config.settings import Settings
 from coordinator.extraction_coordinator import ExtractionCoordinator
 from coordinator.models import CoordinatorResult
@@ -135,7 +136,12 @@ class TaskExecutor:
             task.explicit_archive_path is not None or task.task_path.is_file()
         ):
             task.status = TaskStatus.FAILED
-            task.error_message = "未发现可处理的压缩包"
+            explicit = task.explicit_archive_path or task.task_path
+            task.error_message = (
+                "Invalid STEGO container"
+                if detect_stego_container(explicit, include_invalid=True) is not None
+                else "未发现可处理的压缩包"
+            )
             return TaskExecutionResult(
                 task_id=task.task_id,
                 task_path=task.task_path,

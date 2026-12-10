@@ -39,6 +39,7 @@ class FailureDetail:
     final_tool: ToolName | None = None
     composite_stage: str = ""
     stage_details: list[dict[str, str]] = field(default_factory=list)
+    error_reason_code: str = ""
 
 
 @dataclass
@@ -85,6 +86,9 @@ class TaskReport:
         default_factory=list
     )
     summary: str = ""
+    error_class: str = "ok"
+    retryable: bool = False
+    error_reason_code: str = "ok"
 
 
 @dataclass

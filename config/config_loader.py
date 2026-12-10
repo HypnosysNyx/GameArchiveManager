@@ -53,9 +53,11 @@ class ConfigLoader:
                 self._warn(f"不支持的配置字段，已忽略: {field_name}")
                 continue
             if not validator(value):
-                self._warn(
-                    f"配置值无效，已使用默认值: {field_name}={value!r}"
+                detail = (
+                    field_name if field_name == "stego_passwords"
+                    else f"{field_name}={value!r}"
                 )
+                self._warn(f"配置值无效，已使用默认值: {detail}")
                 continue
             if field_name == "theme_mode":
                 theme_mode = value
@@ -118,6 +120,13 @@ class ConfigLoader:
             "ignore_pc": lambda value: type(value) is bool,
             "save_passwords": lambda value: type(value) is bool,
             "auto_try_password": lambda value: type(value) is bool,
+            "auto_empty_folder_passwords": lambda value: type(value) is bool,
+            "stego_passwords": lambda value: type(value) is list and all(
+                type(item) is str and bool(item.strip())
+                and not any(char in item for char in "\0\r\n")
+                for item in value
+            ),
+            "verify_no_wrapped_media": lambda value: type(value) is bool,
             "seven_zip_path": is_optional_path,
             "winrar_path": is_optional_path,
             "lz4_path": is_optional_path,

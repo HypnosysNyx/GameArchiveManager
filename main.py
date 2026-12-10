@@ -619,10 +619,20 @@ class CliSessionController:
 
 def main() -> int:
     """Create one application session; every task remains service-managed."""
-    if sys.argv[1:2] == ["--machine-json"]:
+    arguments = sys.argv[1:]
+    machine_flags = {
+        "-h", "--help",
+        "--input", "--output", "--result", "--dry-run", "--members-file",
+        "--batch-max-bytes", "--progress-jsonl", "--verify-no-wrapped-media", "--verify-ffprobe",
+        "--auto-empty-folder-passwords", "--no-auto-empty-folder-passwords",
+        "--stego-password",
+    }
+    if arguments[:1] == ["--machine-json"] or any(
+        argument.partition("=")[0] in machine_flags for argument in arguments
+    ):
         from pan_machine import main as machine_main
 
-        return machine_main(sys.argv[2:])
+        return machine_main(arguments[1:] if arguments[:1] == ["--machine-json"] else arguments)
     try:
         service = GameArchiveService()
     except Exception as error:

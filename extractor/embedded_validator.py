@@ -2,6 +2,7 @@
 
 import re
 
+from application.error_classification import classify_7zip_failure, classify_outcome
 from cleanup.runtime_tracker import register_created_directory
 from extractor.embedded_work import EmbeddedIncomplete
 from extractor.extractor_models import ExtractionResult, ExtractionStageDiagnostic, ExtractionStatus
@@ -37,7 +38,7 @@ class EmbeddedValidator:
         code, text = self.work.run([str(tool.path), "l", "-slt", *options,
                                     str(plan.archive_path)], plan.archive_path.parent, password)
         if code:
-            return self._failure(text, password, "LISTING")
+            return self._failure(text, password, "LISTING", exit_code=code)
         text = text.replace("\r\r\n", "\n").replace("\r\n", "\n")
         archive_header, separator, entries = text.partition("----------")
         if not separator or any(line.strip().startswith("Offset = ") and
@@ -68,10 +69,10 @@ class EmbeddedValidator:
                 raise EmbeddedIncomplete("OUTPUT_QUOTA_REACHED")
 
         code, text = self.work.run([str(tool.path), "x", *options,
-            str(plan.archive_path), f"-o{plan.output_path}", "-aos", "-y"],
+            str(plan.archive_path), f"-o{plan.output_path}", "-aos", "-y", "-sns-"],
             plan.archive_path.parent, password, monitor)
         if code:
-            return self._failure(text, password, "DATA_EXTRACTION")
+            return self._failure(text, password, "DATA_EXTRACTION", exit_code=code)
         monitor()
         # x exit 0 verifies actual data/CRC. A successful listing never suffices.
         return ExtractionResult(True, "embedded data validation succeeded",
@@ -81,12 +82,18 @@ class EmbeddedValidator:
                 normalized_reason="SUCCESS")])
 
     @staticmethod
-    def _failure(text, password, stage, code="TOOL_NONZERO"):
+    def _failure(text, password, stage, code="TOOL_NONZERO", exit_code=None):
         status = SevenZipExtractor._classify_error(text)
         if password is None and status is ExtractionStatus.WRONG_PASSWORD:
             status = ExtractionStatus.PASSWORD_REQUIRED
+        reason_code = code if status is ExtractionStatus.FAILED else status.value
+        outcome = (
+            classify_7zip_failure(exit_code, text, code=reason_code) if exit_code is not None
+            else classify_outcome(code=reason_code, message=text)
+        )
         return ExtractionResult(False, "embedded validation rejected candidate",
             tool_used=ToolName.SEVEN_ZIP, status=status,
+            error_reason_code=outcome.reason_code,
             stage_diagnostics=[ExtractionStageDiagnostic(stage,
                 tool=ToolName.SEVEN_ZIP, status=status,
                 error_type=code, normalized_reason=status.value)])

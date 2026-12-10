@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Callable
 
 from analyzer.archive_analyzer import ArchiveAnalyzer
+from application.error_classification import classify_outcome
 from config.settings import Settings
 from execution.models import ExtractionPlan
 from execution.output_paths import OutputPathGenerator
@@ -324,6 +325,7 @@ class ExtractionCoordinator:
                 archive_path=archive,
                 steps=steps,
                 error_message=str(error),
+                error_reason_code=classify_outcome(error=error, message=str(error)).reason_code,
             )
 
     def _execute_plan_with_fallback(
@@ -358,7 +360,15 @@ class ExtractionCoordinator:
             execution_steps.append(
                 f"备用工具输出目录: {active_plan.output_path or '无'}"
             )
+            previous = result
             result = extract(active_plan)
+            if result.status is ExtractionStatus.TOOL_NOT_FOUND:
+                outcome = classify_outcome(
+                    code=previous.error_reason_code or previous.status.value,
+                    message=previous.error or previous.message,
+                )
+                if outcome.reason_code not in {"runtime_error", "tool_missing"}:
+                    result = replace(result, error_reason_code=outcome.reason_code)
             execution_steps.append(
                 f"备用工具状态: {result.status.value} - {result.message}"
             )

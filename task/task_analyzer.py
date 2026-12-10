@@ -1,17 +1,20 @@
 """把现有分析模块组织成只读的任务分析流程。"""
 
-from dataclasses import dataclass, field
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field, replace
 from enum import Enum
 import os
 from pathlib import Path
 import stat
+from typing import Callable
 
 from analyzer.archive_analyzer import ArchiveAnalyzer
 from analyzer.models import ArchiveInfo
 from config.settings import Settings
 from history.storage import HistoryStorage
 from password.manager import PasswordManager
-from password.models import PasswordCandidate, PlatformHint
+from password.models import PasswordCandidate, PasswordSource, PlatformHint
 from scanner.scanner import Scanner
 from scanner.archive_finder import ArchiveFinder, ArchiveScanMode
 from scanner.initial_scan_boundary import (
@@ -20,6 +23,7 @@ from scanner.initial_scan_boundary import (
     InitialScanSpaceResolver,
 )
 from rules.container_policy import ContainerRoleDecision
+from rules.password_rules import strip_empty_folder_password_prefixes
 from task.models import Task
 from task.input_relationship import InputArchiveRelationship
 
@@ -51,7 +55,7 @@ class TaskAnalysisResult:
     file_count: int = 0
     folder_count: int = 0
     archive_results: list[ArchiveInfo] = field(default_factory=list)
-    password_candidates: list[PasswordCandidate] = field(default_factory=list)
+    password_candidates: list[PasswordCandidate] = field(default_factory=list, repr=False)
     ignored_items: list[Path] = field(default_factory=list)
     analysis_status: AnalysisStatus = AnalysisStatus.ANALYZING
     error_message: str = ""
@@ -70,6 +74,47 @@ class TaskAnalysisResult:
     container_role_decisions: list[ContainerRoleDecision] = field(
         default_factory=list
     )
+
+
+@dataclass
+class TaskArchiveScope:
+    """Run-local scan context and transient credentials shared with the pipeline."""
+
+    root: Path
+    additional_candidates: list[PasswordCandidate] = field(default_factory=list, repr=False)
+    secrets: set[str] = field(default_factory=set, repr=False)
+    analysis: TaskAnalysisResult | None = field(default=None, repr=False)
+    tool_progress: Callable[[Path, int], None] | None = field(default=None, repr=False)
+
+    def remember(self, candidates: list[PasswordCandidate]) -> None:
+        self.secrets.update(candidate.password for candidate in candidates if candidate.password)
+
+
+active_archive_scope: ContextVar[TaskArchiveScope | None] = ContextVar(
+    "gam_archive_scope", default=None
+)
+
+
+@contextmanager
+def activate_archive_scope(scope: TaskArchiveScope):
+    token = active_archive_scope.set(scope)
+    try:
+        yield
+    finally:
+        active_archive_scope.reset(token)
+
+
+def expand_folder_password_candidates(
+    candidates: list[PasswordCandidate],
+) -> list[PasswordCandidate]:
+    expanded = []
+    seen = set()
+    for candidate in candidates:
+        for password in strip_empty_folder_password_prefixes(candidate.password):
+            if password not in seen:
+                seen.add(password)
+                expanded.append(replace(candidate, password=password))
+    return expanded
 
 
 class TaskAnalyzer:
@@ -92,6 +137,9 @@ class TaskAnalyzer:
             task_id=task.task_id,
             task_path=task.task_path,
         )
+        scope = active_archive_scope.get()
+        if scope is not None:
+            scope.analysis = result
 
         try:
             explicit_archive = task.explicit_archive_path
@@ -104,9 +152,9 @@ class TaskAnalyzer:
                     scan_mode=ArchiveScanMode.INITIAL_SCAN,
                 )
                 self._copy_initial_scan_diagnostics(result)
-                result.password_candidates = self._explicit_sibling_passwords(
-                    explicit_archive
-                )
+                result.password_candidates = self.explicit_sibling_passwords(explicit_archive)
+                if scope is not None:
+                    scope.remember(result.password_candidates)
                 result.analysis_status = AnalysisStatus.COMPLETED
                 return result
 
@@ -136,20 +184,22 @@ class TaskAnalyzer:
             result.folder_count = len(scan_result.folders)
             result.ignored_items = scan_result.ignored.copy()
 
-            # Scanner 只发现空文件夹；Password Manager 负责候选优先级。
-            password_manager = PasswordManager()
-            ignored_paths = set(scan_result.ignored)
-            for folder_path in scan_result.password_candidates:
-                platform_hint = (
-                    PlatformHint.ANDROID
-                    if folder_path in ignored_paths
-                    else PlatformHint.UNKNOWN
+            if self.settings.auto_empty_folder_passwords:
+                password_manager = PasswordManager()
+                ignored_paths = set(scan_result.ignored)
+                for folder_path in scan_result.password_candidates:
+                    password_manager.add_folder_name_candidate(
+                        folder_path,
+                        platform_hint=(
+                            PlatformHint.ANDROID if folder_path in ignored_paths
+                            else PlatformHint.UNKNOWN
+                        ),
+                    )
+                result.password_candidates = expand_folder_password_candidates(
+                    password_manager.get_candidates_by_priority()
                 )
-                password_manager.add_folder_name_candidate(
-                    folder_path,
-                    platform_hint=platform_hint,
-                )
-            result.password_candidates = password_manager.get_candidates_by_priority()
+            if scope is not None:
+                scope.remember(result.password_candidates)
 
             result.analysis_status = AnalysisStatus.COMPLETED
         except OSError as error:
@@ -159,10 +209,12 @@ class TaskAnalyzer:
 
         return result
 
-    def _explicit_sibling_passwords(
+    def explicit_sibling_passwords(
         self, archive_path: Path
     ) -> list[PasswordCandidate]:
         """Collect only immediate empty real directories beside the selection."""
+        if not self.settings.auto_empty_folder_passwords:
+            return []
         parent = Path(archive_path).expanduser().absolute().parent
         password_manager = PasswordManager()
         reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
@@ -200,7 +252,7 @@ class TaskAnalyzer:
             except OSError:
                 # Unreadable/disappearing siblings are not proven empty.
                 continue
-        return password_manager.get_candidates_by_priority()
+        return expand_folder_password_candidates(password_manager.get_candidates_by_priority())
 
     def _historical_technical_roots(self, task_path: Path) -> set[Path]:
         """Load only persisted run-owned residual paths for this task root."""

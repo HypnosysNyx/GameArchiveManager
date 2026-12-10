@@ -424,7 +424,7 @@ class SettingsDialog(QDialog):
         # 2. Scan scope
         scope_card = self._make_card(body_layout, settings_panel.text(language, "scan_scope"))
         self.bool_checks: dict[str, QCheckBox] = {}
-        for field in settings_panel.PLATFORM_FIELDS:
+        for field in settings_panel.SCAN_FIELDS:
             cb = QCheckBox(settings_panel.field_label(language, field))
             cb.setChecked(bool(self.values.get(field, False)))
             scope_card.addWidget(cb)
@@ -538,12 +538,14 @@ class SettingsDialog(QDialog):
             payload[field] = spin.value()
 
         try:
-            settings_panel.save_form_values(self.config_path, payload)
-        except Exception as error:
+            warning = settings_panel.save_form_values(self.config_path, payload)
+        except (OSError, UnicodeError):
+            warning = settings_panel.text(self.language, "save_unsaved")
+        if warning:
             QMessageBox.critical(
                 self,
                 settings_panel.text(self.language, "save_unsaved"),
-                str(error),
+                warning,
             )
             return
         self.saved_values = payload

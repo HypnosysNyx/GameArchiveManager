@@ -1,12 +1,18 @@
 """使用外部 7z.exe 执行一个 ExtractionPlan。"""
 
+import errno
+import re
 import subprocess
+import tempfile
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass
-from pathlib import Path
+from io import BufferedReader
+from pathlib import Path, PureWindowsPath
+from queue import Empty, SimpleQueue
 from time import monotonic
-from typing import Callable
+from typing import BinaryIO, Callable
 
+from application.error_classification import classify_7zip_failure, classify_outcome, seven_zip_diagnostics
 from config.settings import Settings
 from cleanup.runtime_tracker import register_created_directory
 from execution.models import ExtractionPlan
@@ -71,6 +77,107 @@ def run_extraction_command(
             process.wait()
 
 
+_PROGRESS_SEPARATOR = re.compile(rb"[\r\n\x08]")
+_PROGRESS_PERCENT = re.compile(rb"^\s*([0-9]{1,3})%(?:\s|$)")
+
+
+def _read_progress_stdout(
+    source: BufferedReader, progress: SimpleQueue[tuple[int, str]]
+) -> bytes:
+    captured = bytearray()
+    partial = b""
+    last_percent = -1
+    while True:
+        chunk = source.read1(8192)
+        captured.extend(chunk)
+        lines = _PROGRESS_SEPARATOR.split(partial + chunk)
+        partial = lines.pop() if chunk else b""
+        for line in lines:
+            match = _PROGRESS_PERCENT.match(line)
+            if match is None:
+                continue
+            percent = int(match[1])
+            if last_percent < percent <= 100:
+                progress.put((percent, line.decode("utf-8", "replace").strip()))
+                last_percent = percent
+        if not chunk:
+            return bytes(captured)
+
+
+def _write_process_input(target: BinaryIO, input_text: str) -> None:
+    try:
+        with target:
+            target.write(input_text.encode("utf-8"))
+    except OSError as error:
+        # The child can close stdin without consuming the optional password.
+        if error.errno not in (errno.EPIPE, errno.EINVAL):
+            raise
+
+
+def _run_with_progress(
+    command: list[str],
+    *,
+    timeout: float,
+    cancelled: Callable[[], bool] | None,
+    input_text: str | None,
+    on_progress: Callable[[int, str], None],
+) -> subprocess.CompletedProcess[str] | None:
+    if cancelled is not None and cancelled():
+        return None
+
+    progress: SimpleQueue[tuple[int, str]] = SimpleQueue()
+    with subprocess.Popen(
+        command,
+        stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    ) as process, ThreadPoolExecutor(max_workers=3) as pipes:
+        deadline = monotonic() + timeout
+        try:
+            stdout = pipes.submit(_read_progress_stdout, process.stdout, progress)
+            stderr = pipes.submit(process.stderr.read)
+            streams = [stdout, stderr]
+            if input_text is not None:
+                streams.append(pipes.submit(_write_process_input, process.stdin, input_text))
+            while cancelled is None or not cancelled():
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(command, timeout)
+                finished = all(stream.done() for stream in streams) and process.poll() is not None
+                try:
+                    percent, line = progress.get(timeout=0 if finished else min(0.05, remaining))
+                except Empty:
+                    if finished:
+                        for stream in streams:
+                            stream.result()
+                        return subprocess.CompletedProcess(
+                            command, process.returncode,
+                            stdout.result().decode("utf-8", "replace"),
+                            stderr.result().decode("utf-8", "replace"),
+                        )
+                    continue
+                on_progress(percent, line)
+            return None
+        finally:
+            if process.poll() is None:
+                process.kill()
+            process.wait()
+
+
+def _valid_member_path(member: str) -> bool:
+    normalized = member.replace("\\", "/")
+    parts = normalized.split("/")
+    return (
+        bool(member.strip())
+        and not member.startswith("-")
+        and not PureWindowsPath(member).anchor
+        and any(part not in {"", "."} for part in parts)
+        and not any(part.rstrip(" ") == ".." for part in parts)
+        and not any(ord(char) < 32 for char in member)
+    )
+
+
 class SevenZipExtractor:
     """调用 7-Zip 执行单个 ZIP、RAR 或 7Z 解压计划。"""
 
@@ -96,12 +203,28 @@ class SevenZipExtractor:
     def extract(
         self, plan: ExtractionPlan, password: str | None = None,
         cancelled: Callable[[], bool] | None = None,
+        *,
+        members: list[str] | None = None,
+        on_progress: Callable[[int, str], None] | None = None,
     ) -> ExtractionResult:
-        """执行一个单阶段计划并返回统一结果。"""
+        """Execute the plan, optionally selecting literal 7-Zip member names.
+
+        A selected directory includes its descendants, as in 7-Zip itself.
+        Progress callbacks run on the calling thread.
+        """
         archive = plan.archive_path.expanduser().resolve()
         output = plan.output_path.expanduser().resolve() if plan.output_path else None
         if cancelled is not None and cancelled():
             return CancelledExtraction(output_path=output, tool_used=ToolName.SEVEN_ZIP)
+        if members is not None and (
+            not members or any(not _valid_member_path(member) for member in members)
+        ):
+            return ExtractionResult(
+                success=False,
+                message="7-Zip 成员清单为空或包含不安全路径",
+                output_path=output,
+                status=ExtractionStatus.FAILED,
+            )
         detected_format = plan.detected_format.upper()
 
         if not plan.can_execute:
@@ -181,6 +304,7 @@ class SevenZipExtractor:
                 status=ExtractionStatus.TOOL_NOT_FOUND,
             )
 
+        listfile = None
         try:
             # exist_ok=False 防止并发情况下意外使用已存在目录。
             output.mkdir(parents=True, exist_ok=False)
@@ -200,17 +324,40 @@ class SevenZipExtractor:
                     f"-o{output}",
                     "-aos",  # 双重保护：不覆盖同名文件。
                     "-y",
+                    "-sns-",
                 ]
             )
-            if password is not None:
+            if password is not None or on_progress is not None:
                 # Keep passwords on stdin and out of the process command line.
                 command.append("-sccUTF-8")
-            completed = run_extraction_command(
-                command,
-                timeout=self.process_timeout_seconds,
-                cancelled=cancelled,
-                input_text=f"{password}\n" if password is not None else None,
-            )
+            if members is not None:
+                with tempfile.NamedTemporaryFile(
+                    mode="w", encoding="utf-8", newline="\n",
+                    prefix="gam-7z-members-", suffix=".txt", delete=False,
+                ) as selection:
+                    listfile = Path(selection.name)
+                    # Listfile entries in quotes preserve edge whitespace.
+                    selection.writelines(f'"{member}"\n' for member in members)
+                command.extend(("-spd", "-ssc", "-scsUTF-8", f"@{listfile}"))
+            input_text = f"{password}\n" if password is not None else None
+            if on_progress is None:
+                completed = run_extraction_command(
+                    command, timeout=self.process_timeout_seconds,
+                    cancelled=cancelled, input_text=input_text,
+                )
+            else:
+                command.append("-bsp1")
+
+                def report_progress(percent: int, line: str) -> None:
+                    if password:
+                        line = line.replace(password, "[REDACTED]")
+                    on_progress(percent, line)
+
+                completed = _run_with_progress(
+                    command, timeout=self.process_timeout_seconds,
+                    cancelled=cancelled, input_text=input_text,
+                    on_progress=report_progress,
+                )
         except subprocess.TimeoutExpired:
             return ExtractionResult(
                 success=False,
@@ -219,6 +366,7 @@ class SevenZipExtractor:
                 error=f"超过 {self.process_timeout_seconds} 秒",
                 tool_used=ToolName.SEVEN_ZIP,
                 status=ExtractionStatus.FAILED,
+                error_reason_code="timeout",
             )
         except FileNotFoundError as exc:
             return ExtractionResult(
@@ -236,7 +384,11 @@ class SevenZipExtractor:
                 error=str(exc),
                 tool_used=ToolName.SEVEN_ZIP,
                 status=ExtractionStatus.FAILED,
+                error_reason_code=classify_outcome(error=exc).reason_code,
             )
+        finally:
+            if listfile is not None:
+                listfile.unlink(missing_ok=True)
 
         if completed is None:
             return CancelledExtraction(output_path=output, tool_used=ToolName.SEVEN_ZIP)
@@ -267,6 +419,11 @@ class SevenZipExtractor:
         else:
             message = "7-Zip 解压失败"
 
+        classification = classify_7zip_failure(
+            completed.returncode, completed.stderr, completed.stdout, code=status.value,
+        )
+        if password:
+            error_message = error_message.replace(password, "[REDACTED]")
         return ExtractionResult(
             success=False,
             message=message,
@@ -274,6 +431,7 @@ class SevenZipExtractor:
             error=error_message or f"7-Zip 退出代码: {completed.returncode}",
             tool_used=ToolName.SEVEN_ZIP,
             status=status,
+            error_reason_code=classification.reason_code,
         )
 
     @staticmethod
@@ -303,7 +461,7 @@ class SevenZipExtractor:
     @staticmethod
     def _classify_error(error_message: str) -> ExtractionStatus:
         """根据 7-Zip 的明确错误文字分类，不尝试任何密码。"""
-        normalized = error_message.casefold()
+        normalized = seven_zip_diagnostics(error_message).casefold()
         wrong_password_markers = (
             "wrong password",
             "incorrect password",

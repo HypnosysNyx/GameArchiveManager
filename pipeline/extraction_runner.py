@@ -1,11 +1,23 @@
 """连接 Pipeline、Coordinator 和 ArchiveFinder 的递归执行器。"""
 
+from copy import copy
+from dataclasses import replace
 from pathlib import Path
+import stat
 from typing import Callable
 
+from analyzer.stego_detector import StegoRestoreError
+from analyzer.volume_detector import VolumeConflictError
 from config.settings import Settings
 from coordinator.extraction_coordinator import ExtractionCoordinator
 from coordinator.models import CoordinatorResult
+from execution.output_paths import OutputPathGenerator
+from extractor.dispatcher import (
+    IncompleteStagedArchive,
+    native_archive_progress,
+    prepared_archive,
+    stego_password_candidates,
+)
 from password.models import PasswordCandidate, PasswordSource
 from pipeline.extraction_pipeline import ExtractionPipeline
 from pipeline.models import (
@@ -22,6 +34,19 @@ from scanner.archive_finder import ArchiveFinder, ArchiveScanMode
 from security.extraction_safety import ExtractionSafetyChecker
 from password.session_store import SessionPasswordStore
 from recovery.manual import ManualPasswordCallback
+from task.task_analyzer import active_archive_scope, expand_folder_password_candidates
+
+
+class _StagedOutputStrategy:
+    def __init__(self, strategy, original: Path) -> None:
+        self.strategy = strategy
+        self.original = original
+
+    def create_plan(self, archive_info, content_info):
+        plan = self.strategy.create_plan(archive_info, content_info)
+        if plan.output_path is not None:
+            return replace(plan, output_path=OutputPathGenerator.for_archive(self.original))
+        return plan
 
 
 class ExtractionPipelineRunner:
@@ -76,7 +101,35 @@ class ExtractionPipelineRunner:
             settings=self.settings,
         )
         candidates = password_candidates.copy() if password_candidates else []
+        scope = active_archive_scope.get()
+        if self.settings.auto_empty_folder_passwords:
+            if scope is not None:
+                candidates.extend(scope.additional_candidates)
+        else:
+            candidates = [
+                candidate for candidate in candidates
+                if candidate.source is not PasswordSource.FOLDER_NAME
+            ]
+        stego_passwords = stego_password_candidates(self.settings.stego_passwords)
+        candidates.extend(
+            PasswordCandidate(password=password, source=PasswordSource.USER_INPUT)
+            for password in stego_passwords
+        )
+        if scope is not None:
+            scope.remember(candidates)
         platform_content_root = Path(initial_archive).expanduser().resolve().parent
+        initial_root = scope.root if scope is not None else platform_content_root
+        archive_scopes = {}
+        excluded_directories = set()
+        if scope is not None and scope.analysis is not None:
+            archive_scopes.update(
+                (archive.file_path, (initial_root, archive.volume_files))
+                for archive in scope.analysis.archive_results
+            )
+            excluded_directories = {
+                boundary.path for boundary in scope.analysis.initial_scan_boundaries
+                if not boundary.should_descend
+            }
         execution_records: list[ArchiveExecutionRecord] = []
         skipped_archives: list[SkippedArchiveRecord] = []
         container_role_decisions = []
@@ -123,7 +176,14 @@ class ExtractionPipelineRunner:
                     )
                 if cancelled is not None:
                     process_arguments["cancelled"] = cancelled
-                coordinator_result = self.coordinator.process(**process_arguments)
+                root, known_volumes = archive_scopes.get(
+                    item.archive_path, (initial_root, None)
+                )
+                coordinator_result = self._process_prepared_archive(
+                    item.archive_path, root, known_volumes, process_arguments,
+                    stego_passwords, max_password_attempts,
+                    excluded_directories if item.depth == 0 else None,
+                )
             except (OSError, ValueError) as error:
                 pipeline.steps.append(
                     f"协调任务异常: {item.archive_path} - {error}"
@@ -217,7 +277,7 @@ class ExtractionPipelineRunner:
                 f"发现新压缩包: {len(discovered_archives)} 个，"
                 f"来源: {item.archive_path}"
             )
-            if discovered_archives:
+            if discovered_archives and self.settings.auto_empty_folder_passwords:
                 new_folder_candidates = self._collect_extracted_empty_folder_passwords(
                     output_path,
                     discovered_archives,
@@ -225,6 +285,8 @@ class ExtractionPipelineRunner:
                 )
                 if new_folder_candidates:
                     candidates.extend(new_folder_candidates)
+                    if scope is not None:
+                        scope.remember(new_folder_candidates)
                     pipeline.steps.append(
                         f"从解压目录发现空文件夹密码候选: {len(new_folder_candidates)} 个"
                     )
@@ -256,6 +318,9 @@ class ExtractionPipelineRunner:
                     is_embedded_archive=archive_info.is_embedded_archive,
                 )
                 if added_item is not None:
+                    archive_scopes[added_item.archive_path] = (
+                        output_path.resolve(), archive_info.volume_files
+                    )
                     archive_count += 1
 
             pipeline.mark_processed(item)
@@ -279,6 +344,46 @@ class ExtractionPipelineRunner:
         if result.cancelled:
             result.success = False
         return result
+
+    def _process_prepared_archive(
+        self, original: Path, root: Path, known_volumes: list[Path] | None,
+        arguments: dict, stego_passwords: list[str], max_attempts: int,
+        excluded_directories: set[Path] | None,
+    ) -> CoordinatorResult:
+        candidates = arguments["password_candidates"]
+        restoration_passwords = list(dict.fromkeys([
+            *stego_passwords, *(candidate.password for candidate in candidates if candidate.password),
+        ]))[:max_attempts]
+        scope = active_archive_scope.get()
+        progress = scope.tool_progress if scope is not None else None
+        token = native_archive_progress.set(
+            (lambda percent, _line: progress(original, percent)) if progress is not None else None
+        )
+        try:
+            with prepared_archive(
+                original, root, restoration_passwords, known_volumes=known_volumes,
+                excluded_directories=excluded_directories,
+            ) as entry:
+                if entry == original:
+                    return self.coordinator.process(**arguments)
+                coordinator = copy(self.coordinator)
+                coordinator.strategy = _StagedOutputStrategy(coordinator.strategy, original)
+                result = coordinator.process(**{**arguments, "archive_path": entry})
+                return replace(result, archive_path=original)
+        except IncompleteStagedArchive as error:
+            return CoordinatorResult(
+                success=False, archive_path=original, error_type="MISSING_VOLUME",
+                failure_stage="VOLUME_DETECTION", error_message=str(error),
+                missing_files=error.missing_files, user_message=str(error),
+            )
+        except (StegoRestoreError, VolumeConflictError) as error:
+            error_type = "STEGO_RESTORE_FAILED" if isinstance(error, StegoRestoreError) else "AMBIGUOUS_VOLUME"
+            return CoordinatorResult(
+                success=False, archive_path=original, error_type=error_type,
+                failure_stage="ARCHIVE_PREPARATION", error_message=str(error),
+            )
+        finally:
+            native_archive_progress.reset(token)
 
     @staticmethod
     def _emit_progress(
@@ -337,27 +442,28 @@ class ExtractionPipelineRunner:
                 continue
             for child in children:
                 try:
-                    if child.is_symlink() or not child.is_dir():
+                    metadata = child.lstat()
+                    if not stat.S_ISDIR(metadata.st_mode):
                         continue
-                    # Reject Windows junctions / reparse points if supported.
-                    if hasattr(child, "is_junction") and child.is_junction():
+                    if getattr(metadata, "st_file_attributes", 0) & getattr(
+                        stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400
+                    ):
                         continue
                     if any(child.iterdir()):
                         continue
                 except OSError:
                     continue
-                password = child.name.strip()
-                if not password or password in seen_passwords:
-                    continue
-                seen_passwords.add(password)
                 collected.append(
                     PasswordCandidate(
-                        password=password,
+                        password=child.name,
                         source=PasswordSource.FOLDER_NAME,
                         source_path=child.resolve(),
                     )
                 )
-        return collected
+        return [
+            candidate for candidate in expand_folder_password_candidates(collected)
+            if candidate.password not in seen_passwords
+        ]
 
     @staticmethod
     def _create_record(
