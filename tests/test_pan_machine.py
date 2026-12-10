@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from pan_machine import write_new_result
+from pan_machine import stdout_summary, write_new_result
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -54,8 +54,9 @@ class PanMachineTests(unittest.TestCase):
         self.assertEqual(data["status"], "success")
         self.assertEqual(data["code"], "verified_extraction")
         self.assertTrue(data["source_retained"])
-        self.assertEqual(json.loads(self.result.read_text(encoding="utf-8")), data)
-        return data
+        full = json.loads(self.result.read_text(encoding="utf-8"))
+        self.assertEqual(stdout_summary(full), data)
+        return full
 
     def test_execute_and_recover_same_request_without_rewriting(self):
         before = hashlib.sha256(self.source.read_bytes()).hexdigest()
@@ -68,7 +69,7 @@ class PanMachineTests(unittest.TestCase):
                                              "sha256": hashlib.sha256(self.payload).hexdigest(),
                                              "size": len(self.payload)}])
         original_stat = self.result.stat()
-        self.assertEqual(self.run_cli(), (0, data))
+        self.assertEqual(self.run_cli(), (0, stdout_summary(data)))
         self.assertEqual(self.result.stat().st_mtime_ns, original_stat.st_mtime_ns)
         self.assertEqual(self.result.stat().st_ino, original_stat.st_ino)
         self.assertEqual(hashlib.sha256(self.source.read_bytes()).hexdigest(), before)
@@ -97,7 +98,8 @@ class PanMachineTests(unittest.TestCase):
         shutil.copy2(self.source, inputs / self.source.name)
         code, data = self.run_cli(source=inputs)
         self.assertEqual((code, data["code"]), (0, "verified_extraction"))
-        self.assertEqual(Path(data["files"][0]).read_bytes(), self.payload)
+        full = json.loads(self.result.read_text(encoding="utf-8"))
+        self.assertEqual(Path(full["files"][0]).read_bytes(), self.payload)
         self.assertEqual(self.run_cli(source=inputs), (0, data))
 
     @unittest.skipIf(os.name == "nt", "Creating Win32 symlinks can require administrator privileges")
@@ -121,14 +123,11 @@ class PanMachineTests(unittest.TestCase):
         self.assertEqual(self.result.read_bytes(), before)
         self.assertFalse(self.output.exists())
 
-    def test_existing_foreign_file_is_never_replaced(self):
-        for existing in (b"unrelated data", b'{"schema_version": 1, "status": "success"}'):
-            with self.subTest(existing=existing):
-                self.result.write_bytes(existing)
-                code, data = self.run_cli()
-                self.assertEqual((code, data["code"]), (10, "result_exists_review_required"))
-                self.assertEqual(self.result.read_bytes(), existing)
-        self.assertFalse(self.output.exists())
+    def test_existing_result_is_replaced_for_fresh_output(self):
+        self.result.write_bytes(b"unrelated data")
+        data = self.delivery()
+        self.assertEqual("success", data["status"])
+        self.assertTrue(self.output.exists())
 
     def test_recovery_rejects_altered_manifest_or_delivery(self):
         data = self.delivery()

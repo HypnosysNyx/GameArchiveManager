@@ -625,7 +625,7 @@ def main() -> int:
         "--input", "--output", "--result", "--dry-run", "--members-file",
         "--batch-max-bytes", "--progress-jsonl", "--verify-no-wrapped-media", "--verify-ffprobe",
         "--auto-empty-folder-passwords", "--no-auto-empty-folder-passwords",
-        "--stego-password", "--password-file", "--password-env",
+        "--stego-password", "--password-file", "--password-env", "--fast-verify", "--skip-file-hashes",
     }
     if arguments[:1] == ["--machine-json"] or any(
         argument.partition("=")[0] in machine_flags for argument in arguments

@@ -204,7 +204,10 @@ class NativeArchiveTests(unittest.TestCase):
             self.assertEqual(value, data[key], key)
             self.assertEqual(value, terminal[key], key)
         if result.exists():
-            self.assertEqual(data, json.loads(result.read_text(encoding="utf-8")))
+            from pan_machine import stdout_summary
+            full = json.loads(result.read_text(encoding="utf-8"))
+            self.assertEqual(data, stdout_summary(full))
+            data = full
         return data
 
     def test_real_rar5_listing_and_delivery(self):
@@ -262,7 +265,7 @@ class NativeArchiveTests(unittest.TestCase):
         ):
             with self.subTest(reason=code):
                 data = self.check_machine(source, "result-" + code, classify_outcome(code=code))
-                self.assertEqual([], data["files"])
+                self.assertEqual(0, data["file_count"])
         data = self.check_machine(
             unknown, "dry-invalid", classify_outcome(code="unknown_archive"), "--dry-run",
         )

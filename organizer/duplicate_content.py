@@ -7,6 +7,7 @@ from pathlib import Path
 from time import perf_counter
 
 from organizer.models import FinalContentCandidate
+from security.path_resolution import resolve_path
 
 
 class DuplicateContentStatus(str, Enum):
@@ -173,7 +174,7 @@ class DuplicateContentDetector:
         while stack:
             current = stack.pop()
             for child in current.iterdir():
-                resolved = child.resolve()
+                resolved = resolve_path(child)
                 if resolved in excluded:
                     continue
                 if child.is_dir():

@@ -80,6 +80,9 @@ python main.py --input archive.7z --output extracted --result result.json --pass
 - File candidates precede environment candidates, followed by automatic sources such as the saved local library (if enabled) and empty folders. Exact duplicates are tried once per archive. `--no-auto-empty-folder-passwords` disables folder candidates independently. STEGO authentication gives `--stego-password` and `GAM_STEGO_PASSWORDS` priority at its outer layer.
 - `password_stats` reports distinct candidates for the request, actual password trials, and both counts for each source. Trying the same password against two archives, or against the STEGO layer and its inner archive, counts as two trials. JSONL ends with `COMPLETED` / `completed` or `FAILED` / `failed`.
 - The machine CLI stages inputs and intermediate files privately and publishes verified content to a new output directory. An existing output directory triggers a conflict and is preserved.
+- Stdout contains a compact JSON summary with status, output and result paths, file count, total bytes, and verification mode. Use `--result` for the full file manifest, individual SHA-256 values, and detailed dry-run plans. An existing regular result or progress file can be replaced. An identical, already verified delivery can be reused without modifying the output.
+- `--fast-verify` (alias `--skip-file-hashes`) verifies delivered paths, file counts and sizes and reports how many per-file hashes it skipped. Input archive checks and archive extraction checks still run. Fast verification cannot detect content edits that preserve a file's size. It also retains separate deliveries that would require content hashes to prove they are duplicates.
+- Full-archive delivery removes the staging wrapper and can collapse a sole archive-stem wrapper and consecutive same-name folders. A sibling file or a case-insensitive destination collision preserves the wrapper. Member selection retains the requested relative paths.
 
 ## Running from source
 
@@ -155,6 +158,10 @@ For more details, see [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md), [`docs/CONFIGU
 - **输出位置**：直接输出在任务目录下（排除外包装后的真实目录名，同名自动 `_2`/`_3` 不覆盖），源文件永不修改。
 
 非交互解压 RAR、7z 和 ZIP 时，给 `--password-file <路径>` 传文件路径，或给 `--password-env <变量名>` 传环境变量名。两者均按 LF 或 CRLF 一行一个密码，跳过空行，保留空格和标点。文件支持 UTF-8 BOM。普通归档依次尝试文件、环境变量和自动候选，同一归档内精确去重。`--no-auto-empty-folder-passwords` 独立控制空文件夹来源，STEGO 外层优先尝试自己的候选。结果 JSON 的 `password_stats` 记录去重后的候选数、实际尝试数与各来源计数。JSONL 成功终帧为 `COMPLETED` / `completed`，失败为 `FAILED` / `failed`。机器接口在独立暂存区解压，只向新输出目录发布已校验文件。已有输出目录会原样保留并返回冲突。
+
+标准输出只写精简 JSON，包含状态、产出路径、结果路径、总文件数、总字节数及校验模式。逐文件清单、SHA-256 与详细预检计划由 `--result` 保存。已有普通结果文件和进度文件可替换，已验证的同一份交付可原样复用。全包解压可移除仅含一个子目录的归档名外壳，并折叠连续同名目录。遇到同级文件或大小写不敏感的命名冲突时保留原结构。
+
+`--fast-verify`（别名 `--skip-file-hashes`）校验交付文件的路径、数量和大小，并记录跳过逐文件哈希的数量。归档源文件校验与解压器自身校验继续执行。同大小内容改动无法通过快速模式检出，需要内容哈希才能确认重复的数据会分别交付。
 
 ## 从源码运行
 

@@ -6,6 +6,7 @@ from analyzer.embedded_detector import EmbeddedArchiveDetector
 from analyzer.models import ArchiveInfo
 from analyzer.stego_detector import PNG_SIGNATURE, detect_stego_container
 from analyzer.volume_detector import SplitArchiveDetector, VolumeConflictError, VolumeSet
+from security.path_resolution import resolve_path
 
 
 class ArchiveAnalyzer:
@@ -62,7 +63,7 @@ class ArchiveAnalyzer:
         volume_set: VolumeSet | None = None,
     ) -> ArchiveInfo:
         """分析一个文件并返回真实格式信息。"""
-        requested_path = Path(file_path).expanduser().resolve()
+        requested_path = resolve_path(Path(file_path).expanduser())
         if volume_set is None:
             volume_set = self.volume_detector.detect(requested_path, task_root=task_root)
         if volume_set is not None and volume_set.duplicate_indices:

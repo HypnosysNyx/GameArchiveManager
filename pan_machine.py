@@ -18,6 +18,7 @@ from application.error_classification import classify_outcome
 from cleanup.staging import link_input, remove_owned_tree
 from password.models import PasswordCandidate, PasswordSource
 from password.statistics import PasswordStats, active_password_stats, register_candidates
+from security.path_resolution import resolve_path
 
 
 class MachineError(Exception):
@@ -26,7 +27,8 @@ class MachineError(Exception):
 
 def failure(code, *, outcome=None, **details):
     outcome = outcome or classify_outcome(code=code)
-    return dict(schema_version=1, status="failed", code=code, files=[], **outcome.fields(), **details)
+    return dict(schema_version=1, status="failed", code=code, files=[], file_count=0, total_bytes=0,
+                **outcome.fields(), **details)
 
 
 def exception_failure(error):
@@ -152,19 +154,55 @@ def input_files(source):
 
 
 def write_new_result(path, data):
-    """Publish a complete result atomically, with no replacement on either OS."""
+    """Publish a complete result atomically without replacing a concurrent writer."""
+    write_result(path, data, previous=None)
+
+
+def sidecar_stat(path, code):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if is_link(info) or not stat.S_ISREG(info.st_mode):
+        raise MachineError(code)
+    return info
+
+
+def protect_sidecar(path, protected, code):
+    info = sidecar_stat(path, code)
+    for other in protected:
+        if path == other or (info is not None and other.exists() and path.samefile(other)):
+            raise MachineError(code)
+    return info
+
+
+def replace_sidecar(temporary, path, previous):
+    current = sidecar_stat(path, "output_conflict")
+    if (current is None or not os.path.samestat(previous, current)
+            or previous.st_mtime_ns != current.st_mtime_ns or previous.st_size != current.st_size):
+        raise MachineError("output_conflict")
+    os.replace(temporary, path)
+
+
+def publish_sidecar(temporary, path, previous):
+    if previous is not None:
+        replace_sidecar(temporary, path, previous)
+    elif os.name == "nt":
+        os.rename(temporary, path)
+    else:
+        os.link(temporary, path)
+
+
+def write_result(path, data, previous):
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(dir=path.parent, prefix=".gam-")
     temporary = Path(name)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            json.dump(data, stream)
+            json.dump(data, stream, separators=(",", ":"))
             stream.flush()
             os.fsync(stream.fileno())
-        if os.name == "nt":
-            os.rename(temporary, path)
-        else:
-            os.link(temporary, path)
+        publish_sidecar(temporary, path, previous)
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -176,11 +214,29 @@ def write_new_result(path, data):
             os.close(directory_fd)
 
 
+@contextlib.contextmanager
+def progress_stream(path, previous):
+    # Install a fresh file instead of truncating an inode which could be
+    # shared by another name. Reopen after the rename for Windows sharing.
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=".gam-progress-")
+    temporary = Path(name)
+    try:
+        info = os.fstat(fd)
+        os.close(fd)
+        publish_sidecar(temporary, path, previous)
+    finally:
+        temporary.unlink(missing_ok=True)
+    with path.open("r+", encoding="utf-8") as stream:
+        if not os.path.samestat(info, os.fstat(stream.fileno())):
+            raise MachineError("unsafe_progress_path")
+        yield stream
+
+
 def delivery_path(value, output):
     path = checked_path(value, "unsafe_output")
     if not path.is_absolute() or path == output or not path.is_relative_to(output):
         raise MachineError("unsafe_output")
-    if path != path.resolve(strict=True):
+    if path != resolve_path(path, strict=True):
         raise MachineError("unsafe_output")
     for part in path.parents:
         if part == output:
@@ -190,17 +246,21 @@ def delivery_path(value, output):
     return path
 
 
-def manifest_for(files, output):
+def manifest_for(files, output, *, fast_verify=False):
     manifest = []
     for value in files:
         path = delivery_path(value, output)
-        if not path.is_file():
+        metadata = path.lstat()
+        if not stat.S_ISREG(metadata.st_mode):
             raise MachineError("unsafe_output")
-        manifest.append(dict(path=value, sha256=digest(path), size=path.stat().st_size))
+        entry = dict(path=value, size=metadata.st_size)
+        if not fast_verify:
+            entry["sha256"] = digest(path)
+        manifest.append(entry)
     return manifest
 
 
-def recover(result, request, output, inputs):
+def recover(result, request, output, inputs, *, fast_verify=False):
     info = result.lstat()
     if is_link(info) or not stat.S_ISREG(info.st_mode):
         raise MachineError("result_exists_review_required")
@@ -226,11 +286,44 @@ def recover(result, request, output, inputs):
         marker = delivery_path(output / ".gam-owned", output)
         if not marker.is_file() or marker.read_text(encoding="utf-8") != "v1\n":
             raise MachineError("output_changed")
-        if manifest != manifest_for(files, output):
+        if manifest != manifest_for(files, output, fast_verify=fast_verify):
             raise MachineError("output_changed")
     except (MachineError, OSError, RuntimeError, ValueError) as error:
         raise MachineError("output_changed") from error
-    return {**saved, **classify_outcome(success=True).fields()}
+    output_paths = saved.get("output_paths", [str(output)])
+    if (not isinstance(output_paths, list) or not output_paths
+            or not all(isinstance(root, str) and Path(root).is_relative_to(output)
+                       and all(part != ".." for part in Path(root).parts) for root in output_paths)):
+        raise MachineError("output_changed")
+    return {**saved, **classify_outcome(success=True).fields(),
+            "output_paths": output_paths,
+            **delivery_totals(manifest, fast_verify), "output_path": str(output), "result_path": str(result)}
+
+
+def delivery_totals(manifest, fast_verify):
+    return {
+        "file_count": len(manifest),
+        "total_bytes": sum(entry["size"] for entry in manifest),
+        "fast_verify": fast_verify,
+        "file_hashes_skipped": len(manifest) if fast_verify else 0,
+    }
+
+
+def stdout_summary(data):
+    summary = {key: value for key, value in data.items() if key in {
+        "schema_version", "status", "code", "error_class", "error_reason_code", "retryable",
+        "error_type", "failure_types", "password_stats", "source_retained", "file_count",
+        "total_bytes", "fast_verify", "file_hashes_skipped", "output_path", "result_path",
+    }}
+    if "output_paths" in data:
+        summary["output_path_count"] = len(data["output_paths"])
+        summary["output_paths"] = data["output_paths"][:16]
+    if "capacity" in data:
+        capacity = data["capacity"]
+        summary["capacity"] = {key: value for key, value in capacity.items()
+                               if key not in {"members", "suggested_batches"}}
+        summary["capacity"]["batch_count"] = len(capacity["suggested_batches"])
+    return summary
 
 
 def machine_settings(args, output):
@@ -365,6 +458,7 @@ def execute(source, inputs, request, output, args, settings, members, on_progres
             workspace=None, links=None):
     from application.app_service import GameArchiveService
     from history.storage import HistoryStorage
+    from organizer.output_organizer import OutputOrganizer
 
     class WorkspaceService(GameArchiveService):
         def _cleanup_successful_run(self, *args, **kwargs):
@@ -406,6 +500,11 @@ def execute(source, inputs, request, output, args, settings, members, on_progres
     service = WorkspaceService(
         settings=settings, history_storage=HistoryStorage(publish / "history.json"),
         log_directory=publish / "logs",
+        output_organizer=OutputOrganizer(delivery_directory=publish,
+                                         verify_file_hashes=not args.fast_verify,
+                                         reserved_delivery_names=frozenset({
+                                             ".gam-owned", "history.json", "history.json.lock", "logs",
+                                         })),
     )
     report = service.execute_task(
         staged_source,
@@ -420,22 +519,20 @@ def execute(source, inputs, request, output, args, settings, members, on_progres
                        outcome=classify_outcome(code=report.error_reason_code))
 
     files = set()
-    (publish / "input").mkdir()
+    roots = []
     for value in report.output_paths:
-        root = delivery_path(value, work)
-        staged = publish / "input" / root.relative_to(work)
+        root = delivery_path(value, publish)
+        roots.append(str(output / root.relative_to(publish)))
         for path in (root,) if root.is_file() else root.rglob("*"):
-            path = delivery_path(path, work)
             if path.is_file():
-                files.add(str(staged / path.relative_to(root)))
-        root.rename(staged)
+                files.add(str(path))
     verification = getattr(report, "wrapped_media_verification", None)
     if verification is not None:
         verification = [
-            replace(item, target_dir=str(output / "input" / Path(item.target_dir).relative_to(work)))
+            replace(item, target_dir=str(output / Path(item.target_dir).relative_to(publish)))
             for item in verification
         ]
-    return verified_delivery(files, verification)
+    return {**verified_delivery(files, verification), "output_paths": roots}
 
 
 def single_archive(source):
@@ -461,15 +558,26 @@ def verified_delivery(files, verification):
 
 def run(args):
     source, output, result, inputs = request_paths(args)
+    supplementary = [Path(path).expanduser().resolve()
+                     for path in (args.password_file, args.members_file) if path is not None]
+    result_before = (
+        protect_sidecar(result, [*inputs, *supplementary], "unsafe_result_path")
+        if result is not None else None
+    )
     progress = contextlib.nullcontext(None)
     if args.progress_jsonl == "-":
         progress = contextlib.nullcontext(sys.stderr)
     elif args.progress_jsonl:
         progress_path = checked_path(args.progress_jsonl, "unsafe_progress_path").resolve()
         if (progress_path in (source, result) or progress_path.is_relative_to(output)
+                or output.is_relative_to(progress_path)
                 or (source.is_dir() and progress_path.is_relative_to(source))):
             raise MachineError("unsafe_progress_path")
-        progress = progress_path.open("x", encoding="utf-8")
+        protected = [*inputs, *supplementary]
+        if result is not None:
+            protected.append(result)
+        previous = protect_sidecar(progress_path, protected, "unsafe_progress_path")
+        progress = progress_stream(progress_path, previous)
 
     with progress as stream:
         last_percent = 0
@@ -484,7 +592,8 @@ def run(args):
 
         try:
             data = run_request(
-                args, source, output, result, inputs, on_progress if stream is not None else None,
+                args, source, output, result, result_before, inputs,
+                on_progress if stream is not None else None,
             )
         except (Exception, KeyboardInterrupt) as error:
             data = exception_failure(error)
@@ -493,16 +602,13 @@ def run(args):
         return data
 
 
-def run_request(args, source, output, result, inputs, on_progress):
+def run_request(args, source, output, result, result_before, inputs, on_progress):
     from application.app_service import _redact
     from password.scoring import PasswordScorer
     from password.session_store import SessionPasswordStore
     from task.models import Task
     from task.task_analyzer import TaskAnalyzer
 
-    result_exists = result is not None and os.path.lexists(result)
-    if result_exists and not result.is_file():
-        raise MachineError("result_exists_review_required")
     candidates, password_file = cli_password_candidates(args)
     if password_file is not None:
         inputs = [path for path in inputs if not path.samefile(password_file)]
@@ -530,6 +636,8 @@ def run_request(args, source, output, result, inputs, on_progress):
     register_candidates(initial_candidates)
     secrets = {candidate.password for candidate in initial_candidates}
     request_paths_to_publish = [str(source), str(output), *(path.relative_to(root).as_posix() for path in inputs)]
+    if result is not None:
+        request_paths_to_publish.append(str(result))
     if _redact(request_paths_to_publish, secrets) != request_paths_to_publish:
         raise MachineError("sensitive_request_path")
     request = dict(input=str(source), output=str(output), files=[
@@ -548,12 +656,12 @@ def run_request(args, source, output, result, inputs, on_progress):
         options["verify_ffprobe"] = True
     if args.auto_empty_folder_passwords is not None:
         options["auto_empty_folder_passwords"] = True if args.auto_empty_folder_passwords else False
+    if args.fast_verify:
+        options["fast_verify"] = True
     if options:
         request["options"] = options
-    if result_exists:
-        if args.dry_run:
-            raise MachineError("result_exists_review_required")
-        return recover(result, request, output, inputs)
+    if result_before is not None and not args.dry_run and os.path.lexists(output):
+        return recover(result, request, output, inputs, fast_verify=args.fast_verify)
 
     with contextlib.ExitStack() as rollback:
         try:
@@ -571,13 +679,14 @@ def run_request(args, source, output, result, inputs, on_progress):
                             raise MachineError("input_changed")
                         if data["status"] == "success":
                             publish = workspace / "delivery"
-                            manifest = manifest_for(data["files"], publish)
+                            manifest = manifest_for(data["files"], publish, fast_verify=args.fast_verify)
                             for entry in manifest:
                                 entry["path"] = str(output / Path(entry["path"]).relative_to(publish))
                             data["files"] = [entry["path"] for entry in manifest]
                             if _redact(data["files"], secrets) != data["files"]:
                                 raise MachineError("sensitive_delivery_path")
                             data["manifest"] = manifest
+                            remove_owned_tree(workspace / "input")
                             with (publish / ".gam-owned").open("x", encoding="utf-8") as marker:
                                 marker.write("v1\n")
                             publish_delivery(publish, output, rollback)
@@ -585,11 +694,19 @@ def run_request(args, source, output, result, inputs, on_progress):
             rollback.close()
             data = exception_failure(error)
         stats = active_password_stats.get()
+        data.update(delivery_totals(data.get("manifest", []), args.fast_verify))
+        data["output_path"] = str(output)
+        if data["status"] == "success" and not args.dry_run:
+            data.setdefault("output_paths", [str(output)])
         data["password_stats"] = stats.counts() if stats is not None else PasswordStats().counts()
         data["request"] = request
         try:
             if result is not None:
-                write_new_result(result, data)
+                data["result_path"] = str(result)
+                if result_before is None:
+                    write_new_result(result, data)
+                else:
+                    write_result(result, data, result_before)
         except FileExistsError as error:
             raise MachineError("result_exists_review_required") from error
         rollback.pop_all()
@@ -609,11 +726,13 @@ def main(argv=None):
     )
     parser.add_argument("--input", required=True)
     parser.add_argument("--output", required=True)
-    parser.add_argument("--result", help="New result JSON (optional with --dry-run)")
+    parser.add_argument("--result", help="Write complete result JSON, replacing an existing regular file safely")
     parser.add_argument("--dry-run", action="store_true", help="List capacity without extracting")
     parser.add_argument("--members-file", help="UTF-8 file with one literal member path per line")
     parser.add_argument("--batch-max-bytes", type=int, help="Byte budget per dry-run batch")
-    parser.add_argument("--progress-jsonl", help="Write progress to a new file, or use '-' for stderr")
+    parser.add_argument("--progress-jsonl", help="Write a fresh progress file, or use '-' for stderr")
+    parser.add_argument("--fast-verify", "--skip-file-hashes", action="store_true",
+                        help="Verify delivered paths, counts and sizes without per-file SHA-256")
     parser.add_argument("--verify-no-wrapped-media", action="store_true",
                         help="Inspect the delivered output for archives disguised as media")
     parser.add_argument("--verify-ffprobe", action="store_true",
@@ -637,7 +756,9 @@ def main(argv=None):
             parser.error("Invalid argument combination")
     except MachineError as error:
         outcome = classify_outcome(code=str(error))
-        print(json.dumps(failure(str(error), outcome=outcome, password_stats=PasswordStats().counts())))
+        print(json.dumps(stdout_summary(failure(
+            str(error), outcome=outcome, password_stats=PasswordStats().counts(),
+        ))))
         return outcome.exit_code
     previous_umask = os.umask(0o077) if os.name != "nt" else None
     stats = PasswordStats()
@@ -653,7 +774,9 @@ def main(argv=None):
         if previous_umask is not None:
             os.umask(previous_umask)
     data.setdefault("password_stats", stats.counts())
-    print(json.dumps(data))
+    data.setdefault("fast_verify", args.fast_verify)
+    data.setdefault("file_hashes_skipped", 0)
+    print(json.dumps(stdout_summary(data), separators=(",", ":")))
     return classify_outcome(
         success=data["status"] == "success", code=data["error_reason_code"],
     ).exit_code

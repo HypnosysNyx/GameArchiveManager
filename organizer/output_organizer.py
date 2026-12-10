@@ -4,6 +4,7 @@ import errno
 import hashlib
 import re
 import shutil
+from dataclasses import replace
 from pathlib import Path
 from typing import Iterator
 
@@ -19,6 +20,8 @@ from organizer.models import (
     FinalContentCandidate,
     OrganizedOutputRoot,
 )
+from security.extraction_safety import ExtractionSafetyChecker
+from security.path_resolution import resolve_path
 
 
 class OutputOrganizer:
@@ -34,6 +37,9 @@ class OutputOrganizer:
         delivery_unit_resolver: DeliveryUnitResolver | None = None,
         *,
         copy_reserve_bytes: int = DEFAULT_COPY_RESERVE_BYTES,
+        delivery_directory: Path | None = None,
+        verify_file_hashes: bool = True,
+        reserved_delivery_names: frozenset[str] = frozenset(),
     ) -> None:
         if copy_reserve_bytes < 0:
             raise ValueError("copy_reserve_bytes must be non-negative")
@@ -41,6 +47,9 @@ class OutputOrganizer:
         self.duplicate_detector = duplicate_detector or DuplicateContentDetector()
         self.delivery_unit_resolver = delivery_unit_resolver or DeliveryUnitResolver()
         self.copy_reserve_bytes = copy_reserve_bytes
+        self.delivery_directory = delivery_directory
+        self.verify_file_hashes = verify_file_hashes
+        self.reserved_delivery_names = reserved_delivery_names
         self.last_duplicate_records: list[DuplicateContentRecord] = []
         self.last_delivery_units: list[DeliveryUnit] = []
 
@@ -80,7 +89,9 @@ class OutputOrganizer:
     ) -> tuple[list[OrganizedOutputRoot], list[FinalContentCandidate]]:
         """Resolve all candidates, copy selections, and verify each copy."""
         task_root = Path(task_path).expanduser().resolve()
-        delivery_parent = task_root.parent if task_root.is_file() else task_root
+        delivery_parent = self.delivery_directory or (
+            task_root.parent if task_root.is_file() else task_root
+        )
         owned_set = {
             Path(path).expanduser().resolve()
             for path in (runtime_owned_paths or [])
@@ -120,22 +131,36 @@ class OutputOrganizer:
         self.delivery_unit_resolver.include_ancestor_content(
             candidates, self.last_delivery_units, owned_set
         )
-        self.last_duplicate_records = self.duplicate_detector.detect(candidates)
+        # Size matches alone cannot justify discarding a result.
+        self.last_duplicate_records = (
+            self.duplicate_detector.detect(candidates) if self.verify_file_hashes else []
+        )
         selected = [item for item in candidates if item.is_final_content]
         if not selected:
             return [], candidates
 
         delivery_parent.mkdir(parents=True, exist_ok=True)
+        occupied = {path.name.casefold() for path in delivery_parent.iterdir()}
+        occupied.update(self.reserved_delivery_names)
+        basenames = [self._destination_name(candidate) for candidate in selected]
         delivery_plan = []
-        for candidate in selected:
+        for index, candidate in enumerate(selected):
             source = candidate.content_root
             if not source.exists():
                 raise FileNotFoundError(
                     f"Final content root does not exist: {source}"
                 )
 
-            base_name = self._destination_name(candidate)
-            resolved_source = source.resolve()
+            base_name = basenames[index]
+            if self.delivery_directory is not None:
+                compact = self._compact_root(candidate)
+                reserved = occupied | {
+                    name.casefold() for other, name in enumerate(basenames) if other != index
+                }
+                if compact != source and compact.name.casefold() not in reserved:
+                    candidate = replace(candidate, content_root=compact)
+                    source, base_name = compact, compact.name
+            resolved_source = resolve_path(source)
             is_runtime_owned = (
                 resolved_source in owned_set
                 or any(parent in owned_set for parent in resolved_source.parents)
@@ -148,9 +173,16 @@ class OutputOrganizer:
                 and not is_runtime_owned
                 and not candidate.excluded_owned_outputs
             )
-            delivery_plan.append((candidate, base_name, already_in_place))
+            destination = delivery_parent / base_name
+            if not already_in_place and self.delivery_directory is not None:
+                suffix = 2
+                while destination.name.casefold() in occupied:
+                    destination = delivery_parent / f"{base_name}_{suffix}"
+                    suffix += 1
+                occupied.add(destination.name.casefold())
+            delivery_plan.append((selected[index], candidate, destination, already_in_place))
 
-        copies = [candidate for candidate, _, in_place in delivery_plan if not in_place]
+        copies = [candidate for _, candidate, _, in_place in delivery_plan if not in_place]
         if len(copies) > 1:
             copy_bytes = sum(
                 self._copy_size(
@@ -162,14 +194,15 @@ class OutputOrganizer:
             self._check_copy_space(delivery_parent, copy_bytes)
 
         organized: list[OrganizedOutputRoot] = []
-        for candidate, base_name, already_in_place in delivery_plan:
+        for original, candidate, destination, already_in_place in delivery_plan:
             if already_in_place:
                 destination = candidate.content_root
             else:
-                destination = self._available_destination(delivery_parent, base_name)
+                if self.delivery_directory is None:
+                    destination = self._available_destination(delivery_parent, destination.name)
                 self._copy_candidate(candidate, destination)
                 self._verify_copy(candidate, destination)
-            candidate.final_output_path = destination
+            original.final_output_path = destination
             organized.append(
                 OrganizedOutputRoot(
                     archive_path=candidate.source_archive,
@@ -182,6 +215,25 @@ class OutputOrganizer:
             )
 
         return organized, candidates
+
+    def _compact_root(self, candidate: FinalContentCandidate) -> Path:
+        """Select payload under a sole archive wrapper or repeated directory name."""
+        root = candidate.content_root
+        stem = self.resolver._archive_stem(candidate.source_archive).casefold()
+        archive_wrapper = root == candidate.physical_root or root.name.casefold() == stem
+        excluded = set(candidate.excluded_owned_outputs)
+        while root.is_dir():
+            children = list(root.iterdir())
+            if len(children) != 1:
+                break
+            child = children[0]
+            if (child in excluded or ExtractionSafetyChecker._is_link_or_reparse_point(child)
+                    or not child.is_dir()
+                    or not (archive_wrapper or child.name.casefold() == root.name.casefold())):
+                break
+            root = child
+            archive_wrapper = root.name.casefold() == stem
+        return root
 
     def _destination_name(self, candidate: FinalContentCandidate) -> str:
         if candidate.content_root != candidate.physical_root:
@@ -213,7 +265,7 @@ class OutputOrganizer:
                 return [
                     name
                     for name in names
-                    if (current / name).resolve() in excluded
+                    if resolve_path(current / name) in excluded
                 ]
 
             shutil.copytree(source, destination, ignore=ignore)
@@ -247,17 +299,21 @@ class OutputOrganizer:
         if source_manifest != destination_manifest:
             raise OSError("Final output verification failed")
 
-    @staticmethod
     def _manifest(
-        root: Path, excluded: set[Path]
-    ) -> dict[str, tuple[int, str]]:
+        self, root: Path, excluded: set[Path]
+    ) -> dict[str, tuple[int, str] | int]:
         excluded = {path.resolve() for path in excluded}
+        fingerprint = self._file_fingerprint if self.verify_file_hashes else self._file_size
         if root.is_file():
-            return {root.name: OutputOrganizer._file_fingerprint(root)}
+            return {root.name: fingerprint(root)}
         return {
-            path.relative_to(root).as_posix(): OutputOrganizer._file_fingerprint(path)
+            path.relative_to(root).as_posix(): fingerprint(path)
             for path in OutputOrganizer._iter_files(root, excluded)
         }
+
+    @staticmethod
+    def _file_size(path: Path) -> int:
+        return path.stat().st_size
 
     @staticmethod
     def _iter_files(root: Path, excluded: set[Path]) -> Iterator[Path]:
@@ -268,7 +324,7 @@ class OutputOrganizer:
         while stack:
             current = stack.pop()
             for child in current.iterdir():
-                resolved = child.resolve()
+                resolved = resolve_path(child)
                 if resolved in excluded:
                     continue
                 if child.is_dir():

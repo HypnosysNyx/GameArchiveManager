@@ -15,9 +15,11 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+from zipfile import ZipFile
 
 import pan_machine
 from application.app_service import GameArchiveService
+from organizer.output_organizer import OutputOrganizer
 from password.models import PasswordCandidate, PasswordSource
 from tests.test_v04_battle_hardening_e2e import seal
 from tools.models import ToolName
@@ -102,8 +104,12 @@ class MachinePasswordAndCleanupTests(unittest.TestCase):
                              "A fixture password appeared in diagnostics")
         self.assertEqual(expected, process.returncode, process.stdout)
         data = json.loads(process.stdout)
+        self.assertNotIn("files", data)
+        self.assertNotIn("manifest", data)
         if persist:
-            self.assertEqual(data, json.loads((self.root / f"{label}.json").read_text(encoding="utf-8")))
+            full = json.loads((self.root / f"{label}.json").read_text(encoding="utf-8"))
+            self.assertEqual(data, pan_machine.stdout_summary(full))
+            data = full
         else:
             self.assertFalse((self.root / f"{label}.json").exists())
         events = [json.loads(line) for line in trace.splitlines()]
@@ -322,7 +328,8 @@ class MachinePasswordAndCleanupTests(unittest.TestCase):
         ):
             rc = pan_machine.main(self.command(cover, "stego", "--password-env", VARIABLE))
         self.assertEqual(0, rc, stdout.getvalue())
-        data = json.loads(stdout.getvalue())
+        data = json.loads((self.root / "stego.json").read_text(encoding="utf-8"))
+        self.assertEqual(json.loads(stdout.getvalue()), pan_machine.stdout_summary(data))
         self.assert_stats(data, cli_env=(1, 1), empty_folder=(1, 0), saved=(1, 0), stego=(1, 1))
         self.assert_delivery(data, self.root / "stego")
         diagnostics = [stdout.getvalue(), stderr.getvalue(), (self.root / "stego.json").read_text()]
@@ -344,3 +351,191 @@ class MachinePasswordAndCleanupTests(unittest.TestCase):
                             "--password-env", VARIABLE, env=env, secrets=(ENV_PASSWORD, WRONG_PASSWORD))
         self.assert_stats(selected, cli_env=(2, 2))
         self.assert_delivery(selected, self.root / "selected")
+
+    def make_tree_archive(self, name, top, files, *, password=None):
+        build = self.root / "build" / name
+        for relative, content in files.items():
+            target = build / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(content)
+        archive = self.source / name
+        flags = [f"-p{password}"] if password else []
+        subprocess.run([self.seven_zip, "a", "-t7z", "-mx=0", *flags, str(archive), top],
+                       cwd=build, check=True, capture_output=True, timeout=30)
+        return archive
+
+    def test_password_retry_delivers_one_compact_chinese_game_tree(self):
+        game = "【PC】Leviathan"
+        wrapper = f"M4172/{game}/{game.upper()}/{game}"
+        expected = {f"{game}/Leviathan.exe": PAYLOAD, f"{game}/assets/level.dat": b"one level"}
+        archive = self.make_tree_archive(
+            "M4172.7z", "M4172",
+            {f"{wrapper}/{relative.split('/', 1)[1]}": value for relative, value in expected.items()},
+            password=ENV_PASSWORD,
+        )
+        original = archive.read_bytes()
+        data = self.cli(archive, "game", "--password-env", VARIABLE,
+                        env=dict(self.env, **{VARIABLE: f"{WRONG_PASSWORD}\n{ENV_PASSWORD}"}),
+                        secrets=(WRONG_PASSWORD, ENV_PASSWORD))
+        self.assert_stats(data, cli_env=(2, 2))
+        output = self.root / "game"
+        self.assertEqual([str(output / game)], data["output_paths"])
+        self.assertEqual(expected, {
+            path.relative_to(output).as_posix(): path.read_bytes()
+            for filename in data["files"] for path in [Path(filename)]
+        })
+        disk_files = {path.relative_to(output).as_posix() for path in output.rglob("*") if path.is_file()}
+        self.assertEqual(set(expected), {
+            name for name in disk_files
+            if not name.startswith("logs/") and name not in {".gam-owned", "history.json", "history.json.lock"}
+        })
+        self.assertFalse((output / "input").exists())
+        self.assertFalse(list(output.rglob("*_password_attempt_*")))
+        self.assertEqual(original, archive.read_bytes())
+
+    def test_compaction_preserves_siblings_and_case_insensitive_collisions(self):
+        self.make_tree_archive("outer.7z", "outer", {"outer/Game/Game/start.exe": b"one"})
+        self.make_tree_archive("other.7z", "gAmE", {"gAmE/other.exe": b"two"})
+        self.make_tree_archive("mixed.7z", "Project", {
+            "Project/Project/main.exe": b"three",
+            "Project/README.txt": b"four",
+        })
+        data = self.cli(self.source, "collisions")
+        output = self.root / "collisions"
+        files = map(Path, data["files"])
+        self.assertEqual({
+            "outer/Game/Game/start.exe": b"one",
+            "gAmE/other.exe": b"two",
+            "Project/Project/main.exe": b"three",
+            "Project/README.txt": b"four",
+        }, {path.relative_to(output).as_posix(): path.read_bytes() for path in files})
+
+    def test_nested_encrypted_archive_attempts_preserve_only_outer_and_inner_user_files(self):
+        inner = self.make_tree_archive(
+            "inner.7z", "Game", {"Game/Game/play.exe": PAYLOAD}, password=ENV_PASSWORD,
+        )
+        outer = self.source / "outer.zip"
+        with ZipFile(outer, "w") as bundle:
+            bundle.write(inner, "Container/inner.7z")
+            bundle.writestr("Container/installation.txt", b"keep the outer instructions")
+        data = self.cli(outer, "nested", "--password-env", VARIABLE,
+                        env=dict(self.env, **{VARIABLE: f"{WRONG_PASSWORD}\n{ENV_PASSWORD}"}),
+                        secrets=(WRONG_PASSWORD, ENV_PASSWORD))
+        output = self.root / "nested"
+        contents = {Path(filename).name: Path(filename).read_bytes() for filename in data["files"]}
+        self.assertEqual({"installation.txt": b"keep the outer instructions", "play.exe": PAYLOAD}, contents)
+        self.assertEqual(2, data["file_count"])
+        self.assertEqual(2, len(data["files"]))
+        self.assert_stats(data, cli_env=(2, 2))
+        self.assertFalse(list(output.rglob("*_password_attempt_*")))
+        self.assertFalse(list(output.rglob("inner.7z")))
+
+    def test_fast_recovery_validates_file_sizes_with_existing_result(self):
+        archive = self.make_archive("quick.7z")
+        data = self.cli(archive, "recover", "--fast-verify")
+        original_result = (self.root / "recover.json").read_bytes()
+        repeat = self.cli(archive, "recover", "--skip-file-hashes")
+        self.assertEqual(data, repeat)
+        delivered, = map(Path, data["files"])
+        delivered.write_bytes(PAYLOAD + b"changed size")
+        process = subprocess.run([sys.executable, "-B", str(ROOT / "main.py"),
+                                  *self.command(archive, "recover", "--fast-verify")],
+                                 cwd=self.root, env=self.env, capture_output=True, text=True, timeout=40)
+        self.assertEqual(10, process.returncode)
+        self.assertEqual("output_changed", json.loads(process.stdout)["code"])
+        self.assertEqual(original_result, (self.root / "recover.json").read_bytes())
+
+    def test_repeated_wrappers_shorten_a_member_path_that_exceeds_260_characters(self):
+        game = "【PC】" + "LongGameName" * 4
+        member = "/".join(["carrier", *([game] * 5), "start.exe"])
+        self.assertGreater(len(str(self.root / member)), 260)
+        archive = self.make_tree_archive("carrier.7z", "carrier", {member: PAYLOAD})
+        data = self.cli(archive, "short", "--fast-verify")
+        self.assertEqual([str(self.root / "short" / game / "start.exe")], data["files"])
+        self.assertLess(len(data["files"][0]), 260)
+
+    def test_large_delivery_stdout_is_bounded_and_fast_mode_skips_file_reads_for_hashing(self):
+        files = {f"Game/content/{index:04d}.dat": f"file {index}\n".encode() for index in range(340)}
+        archive = self.make_tree_archive("large.7z", "Game", files)
+        for label, flags in (("strong", ()), ("quick", ("--skip-file-hashes",))):
+            with self.subTest(label=label):
+                stdout, stderr = StringIO(), StringIO()
+                fast = bool(flags)
+                input_digest = pan_machine.digest
+                digested_outputs = []
+
+                def trace_digest(path):
+                    if path.suffix == ".dat":
+                        digested_outputs.append(path)
+                    return input_digest(path)
+
+                with (
+                    patch.dict(os.environ, self.env, clear=True),
+                    patch("pan_machine.digest", side_effect=trace_digest),
+                    patch.object(OutputOrganizer, "_file_fingerprint", side_effect=(
+                        AssertionError("Fast verification hashed an output")
+                        if fast else OutputOrganizer._file_fingerprint
+                    )),
+                    redirect_stdout(stdout), redirect_stderr(stderr),
+                ):
+                    rc = pan_machine.main(self.command(archive, label, *flags))
+                self.assertEqual(0, rc, stdout.getvalue())
+                summary = json.loads(stdout.getvalue())
+                full = json.loads((self.root / f"{label}.json").read_text(encoding="utf-8"))
+                self.assertLess(len(stdout.getvalue().encode("utf-8")), 2048)
+                self.assertNotIn("files", summary)
+                self.assertNotIn("manifest", summary)
+                self.assertNotIn("sha256", stdout.getvalue())
+                self.assertEqual((340, sum(map(len, files.values()))),
+                                 (summary["file_count"], summary["total_bytes"]))
+                self.assertEqual(fast, summary["fast_verify"])
+                self.assertEqual(340 if fast else 0, summary["file_hashes_skipped"])
+                self.assertEqual(0 if fast else 340, len(digested_outputs))
+                self.assertEqual(340, len(full["manifest"]))
+                self.assertTrue(all(("sha256" in item) == (not fast) for item in full["manifest"]))
+                self.assertEqual(str(self.root / f"{label}.json"), summary["result_path"])
+
+    def test_result_and_progress_replace_regular_files_but_preserve_nonempty_output(self):
+        archive = self.make_archive("protected.7z", ENV_PASSWORD)
+        result, progress = self.root / "rerun.json", self.root / "rerun.jsonl"
+        result.write_text("earlier result", encoding="utf-8")
+        progress.write_text("earlier progress\n", encoding="utf-8")
+        env = dict(self.env, **{VARIABLE: ENV_PASSWORD})
+        output = self.root / "rerun"
+        output.mkdir()
+        existing = output / "keep.txt"
+        existing.write_bytes(b"already here")
+        command = [sys.executable, "-B", str(ROOT / "main.py"),
+                   *self.command(archive, "rerun", "--password-env", VARIABLE, progress=str(progress))]
+        blocked = subprocess.run(command, cwd=self.root, env=env, capture_output=True, text=True, timeout=40)
+        self.assertEqual(10, blocked.returncode, blocked.stdout)
+        self.assertEqual("earlier result", result.read_text(encoding="utf-8"))
+        self.assertEqual(b"already here", existing.read_bytes())
+        self.assertEqual([existing], list(output.iterdir()))
+        output.rename(self.root / "preserved")
+        success = self.cli(archive, "rerun", "--password-env", VARIABLE, "--fast-verify",
+                           env=env, progress=str(progress), secrets=(ENV_PASSWORD,))
+        self.assertTrue(success["fast_verify"])
+        self.assertEqual(1, success["file_hashes_skipped"])
+        self.assertNotIn("earlier progress", progress.read_text(encoding="utf-8"))
+        self.assertEqual(b"already here", (self.root / "preserved" / "keep.txt").read_bytes())
+
+    def test_progress_alias_of_source_or_result_is_rejected_without_overwrite(self):
+        archive = self.make_archive("source.7z")
+        original = archive.read_bytes()
+        link = self.root / "linked.jsonl"
+        os.link(archive, link)
+        result = self.root / "alias.json"
+        result.write_text("keep result", encoding="utf-8")
+        for progress in (link, result):
+            with self.subTest(path=progress.name):
+                process = subprocess.run(
+                    [sys.executable, "-B", str(ROOT / "main.py"),
+                     *self.command(archive, "alias", progress=str(progress))],
+                    cwd=self.root, env=self.env, capture_output=True, text=True, timeout=40,
+                )
+                self.assertEqual(20, process.returncode)
+                self.assertEqual("unsafe_progress_path", json.loads(process.stdout)["code"])
+        self.assertEqual("keep result", result.read_text(encoding="utf-8"))
+        self.assertEqual(original, archive.read_bytes())
+        self.assertEqual(original, link.read_bytes())

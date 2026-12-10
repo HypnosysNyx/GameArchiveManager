@@ -4,6 +4,7 @@ from pathlib import Path
 
 from organizer.game_content_classifier import GameContentClassifier
 from organizer.models import ExtractionOutputSource, FinalContentCandidate
+from security.path_resolution import resolve_path
 
 
 class FinalContentRootResolver:
@@ -142,8 +143,8 @@ class FinalContentRootResolver:
             child
             for child in directory.iterdir()
             if not (
-                child.resolve() != source
-                and child.resolve() in owned
+                (resolved := resolve_path(child)) != source
+                and resolved in owned
             )
         ]
 

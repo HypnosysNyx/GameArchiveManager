@@ -337,10 +337,12 @@ class DeliveryUnitResolver:
         if not root.is_dir():
             return []
         high: list[FinalContentCandidate] = []
+        excluded = set(terminal.excluded_owned_outputs)
         for child in root.iterdir():
-            if not child.is_dir():
+            if child in excluded or not child.is_dir():
                 continue
-            evidence = self.classifier.classify(child, set())
+            child_exclusions = {path for path in excluded if child in path.parents}
+            evidence = self.classifier.classify(child, child_exclusions)
             if evidence.score < 60:
                 continue
             high.append(
@@ -353,7 +355,7 @@ class DeliveryUnitResolver:
                     selection_status="NEEDS_USER_SELECTION",
                     selection_reason="MULTIPLE_TERMINAL_DELIVERY_UNITS",
                     suppressed_descendants=[],
-                    excluded_owned_outputs=[],
+                    excluded_owned_outputs=sorted(child_exclusions),
                     final_output_path=None,
                 )
             )

@@ -5,6 +5,7 @@ from pathlib import Path
 
 from config.settings import Settings
 from execution.models import ExtractionPlan
+from execution.output_paths import OutputPathGenerator
 from extractor.extractor_models import ExtractionResult, ExtractionStatus
 from extractor.seven_zip import SevenZipExtractor
 from recovery.password_recovery import PasswordRecoveryEngine
@@ -86,4 +87,6 @@ class PasswordRetryExecutor:
         if output is None or not output.exists():
             return output
 
-        return output.parent / f"{output.name}_password_attempt_{attempt_number}"
+        return OutputPathGenerator.next_available(
+            output.parent / f"{output.name}_password_attempt_{attempt_number}"
+        )

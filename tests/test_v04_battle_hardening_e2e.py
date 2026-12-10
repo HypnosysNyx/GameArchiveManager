@@ -89,8 +89,10 @@ class BattleHardeningEndToEndTests(unittest.TestCase):
         self.assertEqual(expected, process.returncode, process.stdout)
         self.assertEqual(1, len(process.stdout.splitlines()))
         data = json.loads(process.stdout)
-        self.assertEqual(data, json.loads((self.root / f"{label}.json").read_text(encoding="utf-8")))
-        return process, data
+        from pan_machine import stdout_summary
+        full = json.loads((self.root / f"{label}.json").read_text(encoding="utf-8"))
+        self.assertEqual(data, stdout_summary(full))
+        return process, full
 
     def assert_no_secret(self, secret, *values):
         present = any(secret in value for value in values)

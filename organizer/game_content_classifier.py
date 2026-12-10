@@ -4,6 +4,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 
+from security.path_resolution import resolve_path
+
 
 class GameContentConfidence(str, Enum):
     LOW = "LOW"
@@ -41,9 +43,9 @@ class GameContentClassifier:
         excluded_paths: set[Path] | None = None,
         include_recursive_metrics: bool = True,
     ) -> GameContentEvidence:
-        path = Path(root).expanduser().resolve()
+        path = resolve_path(Path(root).expanduser())
         excluded = {
-            Path(item).expanduser().resolve()
+            resolve_path(Path(item).expanduser())
             for item in (excluded_paths or set())
         }
         if not path.exists():
@@ -61,7 +63,7 @@ class GameContentClassifier:
             )
 
         immediate = [
-            child for child in path.iterdir() if child.resolve() not in excluded
+            child for child in path.iterdir() if resolve_path(child) not in excluded
         ]
         immediate_names = {child.name.casefold() for child in immediate}
         immediate_files = [child for child in immediate if child.is_file()]
@@ -80,7 +82,7 @@ class GameContentClassifier:
             except OSError:
                 continue
             for child in children:
-                resolved = child.resolve()
+                resolved = resolve_path(child)
                 if resolved in excluded:
                     continue
                 if child.is_dir():
