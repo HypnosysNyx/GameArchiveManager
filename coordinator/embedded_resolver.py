@@ -7,6 +7,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from analyzer.embedded_detector import EmbeddedDiagnosticReason
+from application.error_classification import classify_outcome
 from cleanup.runtime_tracker import register_created_directory
 from coordinator.models import CoordinatorResult
 from execution.output_paths import OutputPathGenerator
@@ -52,6 +53,7 @@ class EmbeddedResolver:
             )
             self.steps.append(message)
             return CoordinatorResult(False, self.plan.archive_path,
+                error_reason_code=classify_outcome(code=str(error)).reason_code,
                 steps=self.steps, error_message=message,
                 failure_stage="EMBEDDED_VALIDATION", error_type="EMBEDDED_INCOMPLETE",
                 user_message="内嵌归档搜索或验证未完成",
@@ -101,7 +103,7 @@ class EmbeddedResolver:
                     stage="CANDIDATE_SAFETY", detected_format=candidate.format,
                     status=Status.FAILED, error_type="CANDIDATE_REJECTED",
                     normalized_reason=f"offset={candidate.offset}; FAILED"))
-                self.last = ExtractionResult(False, "candidate safety check rejected",
+                self.last = ExtractionResult(False, "candidate safety check rejected", error=plan.message,
                     status=Status.FAILED, stage_diagnostics=self.diagnostics.copy(),
                     embedded_host=self.plan.archive_path, embedded_offset=candidate.offset,
                     embedded_format=candidate.format, embedded_validation_state="FAILED")

@@ -47,3 +47,4 @@ class ExtractionResult:
     embedded_offset: int | None = None
     embedded_format: str = ""
     embedded_validation_state: str = ""
+    error_reason_code: str = ""

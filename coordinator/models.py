@@ -29,3 +29,4 @@ class CoordinatorResult:
     manual_password_used: bool = False
     password_recovery_result: str = ""
     control_action: str = ""
+    error_reason_code: str = ""

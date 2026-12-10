@@ -18,8 +18,9 @@ from password.session_store import SessionPasswordStore
 
 
 PLATFORM_FIELDS = ("ignore_android", "ignore_AZ", "ignore_pc")
-PASSWORD_FIELDS = ("save_passwords", "auto_try_password")
-BOOLEAN_FIELDS = PLATFORM_FIELDS + PASSWORD_FIELDS
+SCAN_FIELDS = PLATFORM_FIELDS + ("verify_no_wrapped_media",)
+PASSWORD_FIELDS = ("save_passwords", "auto_try_password", "auto_empty_folder_passwords")
+BOOLEAN_FIELDS = SCAN_FIELDS + PASSWORD_FIELDS
 PATH_FIELDS = ("seven_zip_path", "winrar_path", "lz4_path")
 NUMBER_FIELDS = (
     "max_recursive_depth",
@@ -37,6 +38,8 @@ LABELS = {
     "ignore_pc": "忽略 PC 标签内容",
     "save_passwords": "成功验证的密码自动保存到本机",
     "auto_try_password": "解压时自动尝试本机密码库",
+    "auto_empty_folder_passwords": "尝试使用空文件夹名称中的密码",
+    "verify_no_wrapped_media": "检查已交付的媒体文件中是否藏有压缩包",
     "seven_zip_path": "7-Zip 路径",
     "winrar_path": "WinRAR 路径",
     "lz4_path": "lz4 路径",
@@ -52,6 +55,8 @@ LABELS_EN = {
     "ignore_android": "Ignore Android content", "ignore_AZ": "Ignore AZ-tagged content", "ignore_pc": "Ignore PC-tagged content",
     "save_passwords": "Save verified passwords to local library",
     "auto_try_password": "Try saved passwords automatically",
+    "auto_empty_folder_passwords": "Try passwords from empty folder names",
+    "verify_no_wrapped_media": "Check delivered media for hidden archives",
     "seven_zip_path": "7-Zip path", "winrar_path": "WinRAR path", "lz4_path": "lz4 path",
     "max_recursive_depth": "Maximum recursion depth", "max_archive_tasks": "Maximum archive tasks",
     "max_initial_archive_tasks": "Maximum initial archive tasks", "max_embedded_candidates": "Maximum embedded candidates",
@@ -134,6 +139,8 @@ def _normalise_values(values: dict[str, object]) -> tuple[dict[str, object] | No
     validators = ConfigLoader._validators()
     result: dict[str, object] = {}
     for field in BOOLEAN_FIELDS:
+        if field not in values and field in ("auto_empty_folder_passwords", "verify_no_wrapped_media"):
+            continue
         value = values.get(field)
         if type(value) is not bool:
             return None, f"{LABELS[field]} 必须为开关值。"
@@ -274,7 +281,7 @@ class _SettingsForm(_SETTINGS_FORM_BASE):
         self.checks = tk.Frame(self.content, bg=colors["bg"])
         self.checks.grid(row=4, column=0, sticky="ew", padx=16, pady=(0, 8))
         self._frames.append(self.checks)
-        for field in PLATFORM_FIELDS:
+        for field in SCAN_FIELDS:
             variable = tk.BooleanVar(value=bool(values[field]))
             self.variables[field] = variable
             check = tk.Checkbutton(
@@ -349,7 +356,7 @@ class _SettingsForm(_SETTINGS_FORM_BASE):
             text(self.language, "password_manage"),
             self._open_password_library,
         )
-        self.manage_password_button.grid(row=3, column=0, sticky="ew", pady=(4, 0))
+        self.manage_password_button.grid(row=len(PASSWORD_FIELDS) + 1, column=0, sticky="ew", pady=(4, 0))
 
         self._section_title("limits", 10, (0, 4))
         self.numbers = tk.Frame(self.content, bg=colors["bg"])
@@ -547,13 +554,15 @@ class _SettingsForm(_SETTINGS_FORM_BASE):
             check.grid_remove()
         widest = max(self.font.measure(check.cget("text")) for check in self._checks) + 36
         side_by_side = inner >= widest * 2 + 8
-        for column, check in enumerate(self._checks):
+        for index, check in enumerate(self._checks):
             if side_by_side:
+                row, column = divmod(index, 2)
                 self.checks.columnconfigure(column, weight=1, uniform="check")
-                check.grid(row=0, column=column, sticky="ew", padx=(0 if column == 0 else 8, 0))
+                check.grid(row=row, column=column, sticky="ew", padx=(0 if column == 0 else 8, 0))
             else:
-                self.checks.columnconfigure(column, weight=1 if column == 0 else 0, uniform="")
-                check.grid(row=column, column=0, columnspan=2, sticky="w", pady=(0 if column == 0 else 4, 0))
+                self.checks.columnconfigure(0, weight=1, uniform="")
+                self.checks.columnconfigure(1, weight=0, uniform="")
+                check.grid(row=index, column=0, columnspan=2, sticky="w", pady=(0 if index == 0 else 4, 0))
 
     def _place_path(self, row, label, entry_slot, browse_slot, path_px, browse_w) -> None:
         for widget in (label, entry_slot, browse_slot):

@@ -76,7 +76,7 @@ class PanMachineTests(unittest.TestCase):
     def test_result_pointing_to_source_is_rejected_without_writing(self):
         before = hashlib.sha256(self.source.read_bytes()).hexdigest()
         code, data = self.run_cli(result=self.source)
-        self.assertEqual((code, data["code"]), (1, "unsafe_result_path"))
+        self.assertEqual((code, data["code"]), (20, "unsafe_result_path"))
         self.assertEqual(hashlib.sha256(self.source.read_bytes()).hexdigest(), before)
         self.assertFalse(self.output.exists())
 
@@ -87,7 +87,7 @@ class PanMachineTests(unittest.TestCase):
         for result in (inputs, inputs / "result.json", self.output, self.output / "result.json"):
             with self.subTest(result=result):
                 code, data = self.run_cli(source=inputs, result=result)
-                self.assertEqual((code, data["code"]), (1, "unsafe_result_path"))
+                self.assertEqual((code, data["code"]), (20, "unsafe_result_path"))
         self.assertFalse(self.output.exists())
         self.assertEqual(list(inputs.iterdir()), [inputs / self.source.name])
 
@@ -108,7 +108,7 @@ class PanMachineTests(unittest.TestCase):
         alias = self.root / "alias"
         alias.symlink_to(inputs, target_is_directory=True)
         code, data = self.run_cli(source=inputs, result=alias / "unwritten.json")
-        self.assertEqual((code, data["code"]), (1, "unsafe_result_path"))
+        self.assertEqual((code, data["code"]), (20, "unsafe_result_path"))
         self.assertFalse((inputs / "unwritten.json").exists())
         self.assertFalse(self.output.exists())
 
@@ -116,7 +116,7 @@ class PanMachineTests(unittest.TestCase):
         os.link(self.source, self.result)
         before = self.source.read_bytes()
         code, data = self.run_cli()
-        self.assertEqual((code, data["code"]), (1, "unsafe_result_path"))
+        self.assertEqual((code, data["code"]), (20, "unsafe_result_path"))
         self.assertEqual(self.source.read_bytes(), before)
         self.assertEqual(self.result.read_bytes(), before)
         self.assertFalse(self.output.exists())
@@ -126,7 +126,7 @@ class PanMachineTests(unittest.TestCase):
             with self.subTest(existing=existing):
                 self.result.write_bytes(existing)
                 code, data = self.run_cli()
-                self.assertEqual((code, data["code"]), (1, "result_exists_review_required"))
+                self.assertEqual((code, data["code"]), (10, "result_exists_review_required"))
                 self.assertEqual(self.result.read_bytes(), existing)
         self.assertFalse(self.output.exists())
 
@@ -141,12 +141,12 @@ class PanMachineTests(unittest.TestCase):
             with self.subTest(changed=changed):
                 self.result.write_text(json.dumps(changed), encoding="utf-8")
                 code, error = self.run_cli()
-                self.assertEqual((code, error["code"]), (1, "output_changed"))
+                self.assertEqual((code, error["code"]), (10, "output_changed"))
                 self.assertEqual(json.loads(self.result.read_text(encoding="utf-8")), changed)
         self.result.write_text(json.dumps(data), encoding="utf-8")
         Path(data["files"][0]).write_bytes(b"x" * len(self.payload))
         code, error = self.run_cli()
-        self.assertEqual((code, error["code"]), (1, "output_changed"))
+        self.assertEqual((code, error["code"]), (10, "output_changed"))
         self.assertEqual(json.loads(self.result.read_text(encoding="utf-8")), data)
 
 

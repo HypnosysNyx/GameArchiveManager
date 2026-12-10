@@ -698,7 +698,7 @@ class GameArchiveIntegrationTests(unittest.TestCase):
         from version import APP_NAME, APP_VERSION, BUILD_TYPE
 
         self.assertEqual(APP_NAME, "GameArchiveManager")
-        self.assertEqual(APP_VERSION, "0.3.0")
+        self.assertEqual(APP_VERSION, "0.4.0")
         self.assertEqual(BUILD_TYPE, "Release")
 
     def test_main_confirmation_executes_application_service(self) -> None:
@@ -758,7 +758,7 @@ class GameArchiveIntegrationTests(unittest.TestCase):
         )
         output = stdout.getvalue()
         self.assertIn("GameArchiveManager", output)
-        self.assertIn("版本: 0.3.0", output)
+        self.assertIn("版本: 0.4.0", output)
         self.assertIn("7-Zip:", output)
         self.assertIn("WinRAR:", output)
         self.assertIn("LZ4:", output)
@@ -1392,7 +1392,7 @@ class GameArchiveIntegrationTests(unittest.TestCase):
 
             output = stdout.getvalue()
             self.assertIn("GameArchiveManager", output)
-            self.assertIn("版本: 0.3.0", output)
+            self.assertIn("版本: 0.4.0", output)
             self.assertIn("构建类型: Release", output)
             for display_name, tool_path in (
                 ("7-Zip", tool_paths[ToolName.SEVEN_ZIP]),

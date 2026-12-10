@@ -4,7 +4,8 @@ from pathlib import Path
 
 from analyzer.embedded_detector import EmbeddedArchiveDetector
 from analyzer.models import ArchiveInfo
-from analyzer.volume_detector import SplitArchiveDetector
+from analyzer.stego_detector import PNG_SIGNATURE, detect_stego_container
+from analyzer.volume_detector import SplitArchiveDetector, VolumeConflictError, VolumeSet
 
 
 class ArchiveAnalyzer:
@@ -52,10 +53,20 @@ class ArchiveAnalyzer:
         self.volume_detector = SplitArchiveDetector()
         self.embedded_detector = EmbeddedArchiveDetector()
 
-    def analyze(self, file_path: str | Path, *, scan_embedded: bool = True) -> ArchiveInfo:
+    def analyze(
+        self,
+        file_path: str | Path,
+        *,
+        scan_embedded: bool = True,
+        task_root: str | Path | None = None,
+        volume_set: VolumeSet | None = None,
+    ) -> ArchiveInfo:
         """分析一个文件并返回真实格式信息。"""
         requested_path = Path(file_path).expanduser().resolve()
-        volume_set = self.volume_detector.detect(requested_path)
+        if volume_set is None:
+            volume_set = self.volume_detector.detect(requested_path, task_root=task_root)
+        if volume_set is not None and volume_set.duplicate_indices:
+            raise VolumeConflictError(volume_set)
         path = volume_set.entry_path if volume_set else requested_path
 
         if not path.exists() and volume_set is None:
@@ -71,16 +82,23 @@ class ArchiveAnalyzer:
             probe = b""
 
         real_format = self._detect_format(probe[: self.HEADER_SIZE])
-        if real_format == "UNKNOWN" and volume_set is not None:
+        is_png = probe.startswith(PNG_SIGNATURE)
+        stego = detect_stego_container(path) if is_png else None
+        if stego is not None:
+            real_format = "STEGO" if stego.encrypted else stego.archive_format or "UNKNOWN"
+        elif real_format == "UNKNOWN" and volume_set is not None and not is_png:
             real_format = volume_set.archive_format
         embedded_match = None
-        if scan_embedded and real_format == "UNKNOWN" and path.is_file():
+        if scan_embedded and not is_png and real_format == "UNKNOWN" and path.is_file():
             if self._allows_embedded_scan(path):
                 embedded_match = self.embedded_detector.detect(path)
             else:
                 self.embedded_detector.record_host_type_disabled(path)
         container_chain = self._detect_container_chain(real_format, probe)
-        if embedded_match is not None:
+        plain_trailer = stego is not None and not stego.encrypted
+        if stego is not None:
+            container_chain = ["PNG", real_format]
+        elif embedded_match is not None:
             container_chain = [
                 self.embedded_detector.get_host_format(path),
                 embedded_match.format,
@@ -93,11 +111,10 @@ class ArchiveAnalyzer:
             confidence = 0.0
         else:
             expected_extension = f".{real_format.lower()}"
-            is_fake_extension = (
-                False
-                if volume_set is not None
-                else extension.lower() != expected_extension
-            )
+            if volume_set is not None and stego is None:
+                is_fake_extension = self.volume_detector.POST_INDEX_PATTERN.fullmatch(path.name) is not None
+            else:
+                is_fake_extension = extension.lower() != expected_extension
             confidence = 1.0
 
         return ArchiveInfo(
@@ -113,10 +130,13 @@ class ArchiveAnalyzer:
             missing_volume_files=(
                 volume_set.missing_files if volume_set else []
             ),
-            is_embedded_archive=embedded_match is not None,
-            embedded_offset=(embedded_match.offset if embedded_match else None),
+            is_embedded_archive=plain_trailer or embedded_match is not None,
+            embedded_offset=(
+                stego.payload_offset if plain_trailer
+                else embedded_match.offset if embedded_match else None
+            ),
             embedded_container_format=(
-                embedded_match.format if embedded_match else ""
+                real_format if plain_trailer else embedded_match.format if embedded_match else ""
             ),
             embedded_validation_status=(
                 embedded_match.validation_result.value

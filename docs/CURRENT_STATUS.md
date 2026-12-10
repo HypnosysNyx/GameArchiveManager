@@ -1,8 +1,15 @@
-# Current Status — 0.3.0 Release
+# Current Status — 0.4.0 Release
 
-2026-12-06 verification: Linux full automated suite 396/396 PASS (0 failures, 0 errors, 65 platform-isolated skips), GitHub Actions Windows Python 3.10/3.12 + Native Ubuntu + CodeQL all PASS, Windows x64 PySide6 portable ZIP built on GitHub Actions `windows-2022` PASS, real nested RAR → disguised `.mp4` → encrypted RAR5 auto-unlock with empty-folder password verified PASS using official standalone `7zz` 25.01. Note: `clean_windows_11_vm` inherits the historical VM gate; fresh native Windows 11 desktop GUI manual acceptance was not re-run for this release. Public release details: `docs/RELEASE_NOTES_v0.3.0.md`.
+2026-12-10 verification: Linux full automated suite 443/443 PASS (0 failures, 0 errors, 66 platform-isolated skips), `scripts/verify_project_state.py` Overall PASS, official standalone `7zz` 25.01 real RAR5/7z/ZIP + `ffprobe` native checks PASS. Added STEGO PNG AES-256-GCM container preprocessing (with zero-dependency pure-Python fallback), cross-subdirectory disguised split-volume symlink assembly, prefix-stripped sibling empty-folder password collection, value-based `7zz l -slt` safety inspection with default `-sns-`, standardized `content_blocked` / `transient_failure` error classification (exit codes `0`/`20`/`10`), dry-run capacity preflight & member-subset batch extraction, JSONL streaming progress, and optional anti-missed-shell magic/`ffprobe` post-extraction verification.
 
-Historical 0.3.0rc1, 0.2.0 source-update notes and earlier handoff evidence are retained below.
+Historical 0.3.0, 0.3.0rc1, 0.2.0 source-update notes and earlier handoff evidence are retained below.
+
+## 2026-12-09 RAR5 SLT 安全解析与错误分级加固（v0.4.0）
+
+- 官方 7zz 25.01 实测 RAR5 列表包含三个空链接字段和 `Alternate Stream = -`。预检查按值而非键名识别危险成员；普通及内嵌解压命令默认附加 `-sns-` 禁用 NTFS 备用数据流，且仅放行路径安全的 `Zone.Identifier` 标记。
+- 机器接口在结果 JSON 和 JSONL 的 `finished` 事件中返回 `error_class`、`retryable`、`error_reason_code`。标准退出码 `0` 表示成功，`20` 表示确定性内容阻塞（`content_blocked`，不可重试），`10` 表示可重试瞬时故障（`transient_failure`）。
+- `--verify-ffprobe` 对通过归档魔数终检的交付视频做可选容器探测，损坏视频记录在 `video_findings`，缺失 `ffprobe` 时优雅上报 `ffprobe_available=false`。
+- Linux 完整套件执行 443 项（377 通过，66 平台隔离跳过），`verify_project_state.py` 全部通过。Windows 清洁虚拟机实机验收沿用历史发布门禁。
 
 ## 2026-11-03 空文件夹密码机制：真实发现、修复与验收边界
 

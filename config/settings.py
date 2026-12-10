@@ -1,6 +1,6 @@
 """GameArchiveManager 的用户设置数据模型。"""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 
@@ -43,3 +43,7 @@ class Settings:
     # 用户仍可在 config.json 中显式设为 null 关闭对应限制。
     max_extracted_files: int | None = 100000
     max_total_extracted_size_mb: int | None = 102400
+
+    auto_empty_folder_passwords: bool = True
+    stego_passwords: list[str] = field(default_factory=list, repr=False)
+    verify_no_wrapped_media: bool = False

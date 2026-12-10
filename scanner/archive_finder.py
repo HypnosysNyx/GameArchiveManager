@@ -8,7 +8,7 @@ from pathlib import Path
 
 from analyzer.archive_analyzer import ArchiveAnalyzer
 from analyzer.models import ArchiveInfo
-from analyzer.volume_detector import SplitArchiveDetector
+from analyzer.volume_detector import SplitArchiveDetector, VolumeConflictError, VolumeSet
 from rules.container_policy import (
     ContainerRoleDecision,
     ContainerRolePolicy,
@@ -39,7 +39,7 @@ class ArchiveFinder:
     """Read files recursively and return only analyzer-confirmed archives."""
 
     SUPPORTED_EXTENSIONS = {".zip", ".rar", ".7z", ".lz4"}
-    SUPPORTED_FORMATS = {"ZIP", "RAR", "7Z", "LZ4"}
+    SUPPORTED_FORMATS = {"ZIP", "RAR", "7Z", "LZ4", "STEGO"}
     MIN_CONFIDENCE = 1.0
 
     def __init__(
@@ -55,6 +55,8 @@ class ArchiveFinder:
         self.container_role_policy = container_role_policy or ContainerRolePolicy()
         self.last_scan_diagnostics = InitialScanDiagnostics()
         self.last_container_role_decisions: list[ContainerRoleDecision] = []
+        self.last_volume_conflicts: list[VolumeSet] = []
+        self.last_deferred_volume_sets: list[VolumeSet] = []
         self._analysis_cache: dict[Path, tuple[_AnalysisFingerprint, ArchiveInfo]] = {}
 
     def find(
@@ -77,6 +79,8 @@ class ArchiveFinder:
         root = Path(folder_path).expanduser().resolve()
         self.last_scan_diagnostics = InitialScanDiagnostics()
         self.last_container_role_decisions = []
+        self.last_volume_conflicts = []
+        self.last_deferred_volume_sets = []
         if not root.exists():
             raise FileNotFoundError(f"扫描目录不存在: {root}")
         if root.is_file():
@@ -86,9 +90,7 @@ class ArchiveFinder:
 
         scan_space = initial_space_resolver or InitialScanSpaceResolver(root)
 
-        archives: list[ArchiveInfo] = []
-        seen_volume_groups: set[str] = set()
-        seen_files: set[Path] = set()
+        scan_files: list[Path] = []
         walk_entries: list[
             tuple[Path, tuple[str, ...], tuple[str, ...], tuple[int, ...]]
         ] = []
@@ -131,39 +133,10 @@ class ArchiveFinder:
 
             directory_names.sort()
             file_names.sort()
-            for file_name in file_names:
-                file_path = current / file_name
-                seen_files.add(file_path)
-                try:
-                    archive_info = self._analyze(file_path)
-                except OSError:
-                    continue
-                if not self._is_confirmed_archive(archive_info):
-                    continue
-                decision = self.container_role_policy.classify(
-                    archive_info,
-                    scan_mode=scan_mode,
-                    explicit_input=False,
-                )
-                self.last_container_role_decisions.append(decision)
-                if not decision.should_auto_extract:
-                    continue
-                if archive_info.volume_group:
-                    if archive_info.volume_group in seen_volume_groups:
-                        continue
-                    seen_volume_groups.add(archive_info.volume_group)
-                archives.append(archive_info)
-                if scan_mode is ArchiveScanMode.INITIAL_SCAN:
-                    self.last_scan_diagnostics.archive_candidates.append(
-                        InitialArchiveCandidate(
-                            path=archive_info.file_path,
-                            reason=(
-                                "DISCOVERED_REAL_FORMAT_"
-                                f"{archive_info.real_format}"
-                            ),
-                            explicit=False,
-                        )
-                    )
+            scan_files.extend(current / name for name in file_names)
+
+        archives = self._find_in_scope(root, scan_files, scan_mode)
+        seen_files = set(scan_files)
         self._analysis_cache = {
             path: cached
             for path, cached in self._analysis_cache.items()
@@ -177,12 +150,80 @@ class ArchiveFinder:
         Scanner._remember_walk(root, pruned_directories, walk_entries)
         return archives
 
+    def _find_in_scope(
+        self, root: Path, files: list[Path], scan_mode: ArchiveScanMode
+    ) -> list[ArchiveInfo]:
+        detector = SplitArchiveDetector()
+        numbered = detector.index_numbered(files, task_root=root)
+        indexed_groups: set[str] = set()
+        confirmed: list[tuple[ArchiveInfo, VolumeSet | None]] = []
+        for path in files:
+            volume_set = numbered.get(path)
+            try:
+                if volume_set is not None:
+                    if volume_set.group_id in indexed_groups:
+                        continue
+                    indexed_groups.add(volume_set.group_id)
+                    archive = self.analyzer.analyze(path, volume_set=volume_set)
+                else:
+                    if detector.numbered_match(path.name):
+                        try:
+                            if not path.resolve().is_relative_to(root):
+                                continue
+                        except RuntimeError:  # A symlink loop on older Python versions.
+                            continue
+                    archive = self._analyze(path)
+            except VolumeConflictError as error:
+                self.last_volume_conflicts.append(error.volume_set)
+                continue
+            except OSError:
+                continue
+            if self._is_confirmed_archive(archive):
+                confirmed.append((archive, volume_set))
+
+        # An unnumbered encrypted PNG cannot expose its authenticated basename
+        # until restoration. Keep its possible followers pending in this scope.
+        has_locked_stego = any(
+            archive.real_format == "STEGO" and not archive.is_multi_volume
+            for archive, _ in confirmed
+        )
+        archives = []
+        seen_volume_groups: set[str] = set()
+        for archive, volume_set in confirmed:
+            if has_locked_stego and volume_set and volume_set.entry_path not in volume_set.volume_files:
+                self.last_deferred_volume_sets.append(volume_set)
+                continue
+            decision = self.container_role_policy.classify(
+                archive, scan_mode=scan_mode, explicit_input=False
+            )
+            self.last_container_role_decisions.append(decision)
+            if not decision.should_auto_extract:
+                continue
+            if archive.volume_group:
+                if archive.volume_group in seen_volume_groups:
+                    continue
+                seen_volume_groups.add(archive.volume_group)
+            archives.append(archive)
+            if scan_mode is ArchiveScanMode.INITIAL_SCAN:
+                self.last_scan_diagnostics.archive_candidates.append(
+                    InitialArchiveCandidate(
+                        path=archive.file_path,
+                        reason=f"DISCOVERED_REAL_FORMAT_{archive.real_format}",
+                        explicit=False,
+                    )
+                )
+        return archives
+
     def _find_explicit_file(
         self, path: Path, scan_mode: ArchiveScanMode
     ) -> list[ArchiveInfo]:
         if scan_mode is not ArchiveScanMode.INITIAL_SCAN:
             raise NotADirectoryError(f"扫描路径不是目录: {path}")
-        archive_info = self._analyze(path)
+        try:
+            archive_info = self._analyze(path)
+        except VolumeConflictError as error:
+            self.last_volume_conflicts.append(error.volume_set)
+            return []
         if not self._is_confirmed_archive(archive_info):
             return []
         decision = self.container_role_policy.classify(
@@ -226,31 +267,35 @@ class ArchiveFinder:
         file_fingerprint = Scanner._stat_fingerprint(file_stat)
 
         detector = SplitArchiveDetector
-        for pattern in (
-            detector.NUMBERED_PATTERN,
-            detector.DISGUISED_NUMBERED_PATTERN,
-            detector.PART_RAR_PATTERN,
-            detector.OLD_RAR_PATTERN,
-        ):
-            if match := pattern.match(path.name):
+        patterns = (
+            detector.numbered_match,
+            detector.DISGUISED_NUMBERED_PATTERN.match,
+            detector.PART_RAR_PATTERN.match,
+            detector.OLD_RAR_PATTERN.match,
+        )
+        old_rar = False
+        for match_name in patterns:
+            if match := match_name(path.name):
                 base = match.group("base").casefold()
+                old_rar = match.re is detector.OLD_RAR_PATTERN
                 break
         else:
             if path.suffix.casefold() != ".rar":
                 return file_fingerprint, ()
             # A standalone .rar can become the first volume when .r00 appears.
-            pattern = detector.OLD_RAR_PATTERN
+            match_name = detector.OLD_RAR_PATTERN.match
+            old_rar = True
             base = path.stem.casefold()
 
         siblings = []
         with os.scandir(path.parent) as entries:
             for entry in entries:
-                match = pattern.match(entry.name)
+                match = match_name(entry.name)
                 same_group = (
                     match is not None and match.group("base").casefold() == base
                 )
                 old_rar_entry = (
-                    pattern is detector.OLD_RAR_PATTERN
+                    old_rar
                     and entry.name.casefold() == f"{base}.rar"
                 )
                 if entry.name == path.name or not (same_group or old_rar_entry):

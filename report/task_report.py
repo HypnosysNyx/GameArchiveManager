@@ -2,6 +2,7 @@
 
 from pathlib import Path
 
+from application.error_classification import classify_outcome
 from coordinator.models import CoordinatorResult
 from pipeline.models import ArchiveTaskStatus, PipelineResult
 from extractor.extractor_models import ExtractionStatus
@@ -397,6 +398,15 @@ class ReportGenerator:
             else []
         )
         normalized = cls._readable_reason(reason or "未知失败原因")
+        outcome = classify_outcome(
+            code=result.error_reason_code or (
+                extraction_result.error_reason_code if extraction_result else ""
+            ) or result.error_type or (status.value if status is not None else ""),
+            message="\n".join(filter(None, (
+                result.error_message, result.user_message,
+                extraction_result.message if extraction_result else "",
+            ))),
+        )
         return FailureDetail(
             file_path=result.archive_path,
             stage=cls._failure_stage(result, status),
@@ -411,6 +421,7 @@ class ReportGenerator:
             parent_archive=parent_archive,
             extraction_status=(status.value if status is not None else ""),
             normalized_reason=normalized,
+            error_reason_code=outcome.reason_code,
             password_attempt_count=result.password_attempt_count,
             manual_password_attempt_count=(
                 result.manual_password_attempt_count
