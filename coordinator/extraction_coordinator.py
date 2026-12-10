@@ -11,6 +11,7 @@ from config.settings import Settings
 from execution.models import ExtractionPlan
 from execution.output_paths import OutputPathGenerator
 from execution.strategy import ExecutionStrategy
+from extractor.attempt_workspace import AttemptWorkspace
 from extractor.composite import CompositeExtractor
 from extractor.dispatcher import ExtractorAdapter, ExtractorDispatcher
 from extractor.embedded import EmbeddedExtractor
@@ -130,6 +131,7 @@ class ExtractionCoordinator:
                 error_message="max_password_attempts 必须在 0 到 100 之间",
             )
 
+        attempts = AttemptWorkspace(steps.append)
         try:
             steps.append("开始分析文件真实格式")
             if isinstance(self.analyzer, ArchiveAnalyzer):
@@ -203,9 +205,10 @@ class ExtractionCoordinator:
                     manual_password_callback, session_password_store, steps,
                     cancelled or (lambda: False)).run()
 
-            extract = self.dispatcher.extract
+            adapter = self.dispatcher.extract
             if cancelled is not None:
-                extract = partial(extract, cancelled=cancelled)
+                adapter = partial(adapter, cancelled=cancelled)
+            extract = partial(attempts.run, adapter)
             execute_stage = partial(self._execute_plan_with_fallback, extract=extract)
             if plan.is_composite:
                 composite_result = self.composite_extractor.extract(plan, execute_stage)
@@ -220,9 +223,10 @@ class ExtractionCoordinator:
                 steps.extend(execution_steps)
 
             if first_result.status is ExtractionStatus.SUCCESS:
-                return self._validate_success_result(
-                    archive, first_result, steps
-                )
+                final = self._validate_success_result(archive, first_result, steps)
+                if final.success:
+                    attempts.keep(first_result.output_path)
+                return final
 
             if first_result.status is not ExtractionStatus.PASSWORD_REQUIRED:
                 return self._failed_result(archive, first_result, steps)
@@ -242,6 +246,7 @@ class ExtractionCoordinator:
                 recovery_engine=recovery_engine,
                 extractor=cached_extractor,
                 max_password_attempts=max_password_attempts,
+                isolate_attempts=False,
             )
             final_result = retry_executor.execute()
 
@@ -301,7 +306,7 @@ class ExtractionCoordinator:
             )
             steps.append(f"最终解压状态: {final_result.status.value}")
             if final_result.status is ExtractionStatus.SUCCESS:
-                return self._validate_success_result(
+                final = self._validate_success_result(
                     archive,
                     final_result,
                     steps,
@@ -309,6 +314,9 @@ class ExtractionCoordinator:
                     manual_password_used=manual_password_used,
                     password_recovery_result=password_recovery_result,
                 )
+                if final.success:
+                    attempts.keep(final_result.output_path)
+                return final
             return self._failed_result(
                 archive,
                 final_result,
@@ -327,6 +335,8 @@ class ExtractionCoordinator:
                 error_message=str(error),
                 error_reason_code=classify_outcome(error=error, message=str(error)).reason_code,
             )
+        finally:
+            attempts.close()
 
     def _execute_plan_with_fallback(
         self, plan: ExtractionPlan, *, extract: Callable[..., ExtractionResult],

@@ -4,6 +4,7 @@ from pathlib import Path
 
 from organizer.game_content_classifier import GameContentClassifier
 from organizer.models import ExtractionOutputSource, FinalContentCandidate
+from security.extraction_safety import ExtractionSafetyChecker
 from security.path_resolution import resolve_path
 
 
@@ -21,6 +22,7 @@ class FinalContentRootResolver:
         self,
         outputs: list[ExtractionOutputSource],
         runtime_owned_paths: list[Path] | None = None,
+        *, flatten_nested_dirs: bool = True,
     ) -> list[FinalContentCandidate]:
         normalized_outputs = self._normalize_outputs(outputs)
         owned = {
@@ -37,7 +39,9 @@ class FinalContentRootResolver:
                 if other.physical_output_path != source
                 and source in other.physical_output_path.parents
             ]
-            logical_root, content_root = self._content_roots(output, owned)
+            logical_root, content_root = self._content_roots(
+                output, owned, flatten_nested_dirs=flatten_nested_dirs,
+            )
             excluded = sorted(
                 {
                     path
@@ -104,17 +108,24 @@ class FinalContentRootResolver:
         self,
         output: ExtractionOutputSource,
         owned: set[Path],
+        *, flatten_nested_dirs: bool = True,
     ) -> tuple[Path, Path]:
         source = output.physical_output_path
         if not source.is_dir() or not output.is_intermediate_output:
             return source, source
 
+        if not flatten_nested_dirs and not (output.runtime_owned or source in owned):
+            return source, source
         visible_children = self._visible_children(source, owned, source)
         directories = [path for path in visible_children if path.is_dir()]
         if len(visible_children) != 1 or len(directories) != 1:
             return source, source
 
         logical_root = directories[0]
+        if not flatten_nested_dirs:
+            if ExtractionSafetyChecker._is_link_or_reparse_point(logical_root):
+                return source, source
+            return logical_root, logical_root
         content_root = logical_root
         archive_stem = self._archive_stem(output.archive_path)
         nested = self._visible_children(logical_root, owned, source)

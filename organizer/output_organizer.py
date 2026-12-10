@@ -40,6 +40,7 @@ class OutputOrganizer:
         delivery_directory: Path | None = None,
         verify_file_hashes: bool = True,
         reserved_delivery_names: frozenset[str] = frozenset(),
+        flatten_nested_dirs: bool = True,
     ) -> None:
         if copy_reserve_bytes < 0:
             raise ValueError("copy_reserve_bytes must be non-negative")
@@ -50,6 +51,7 @@ class OutputOrganizer:
         self.delivery_directory = delivery_directory
         self.verify_file_hashes = verify_file_hashes
         self.reserved_delivery_names = reserved_delivery_names
+        self.flatten_nested_dirs = flatten_nested_dirs
         self.last_duplicate_records: list[DuplicateContentRecord] = []
         self.last_delivery_units: list[DeliveryUnit] = []
 
@@ -96,7 +98,12 @@ class OutputOrganizer:
             resolve_path(Path(path).expanduser())
             for path in (runtime_owned_paths or [])
         }
-        candidates = self.resolver.resolve(outputs, runtime_owned_paths)
+        if self.flatten_nested_dirs:
+            candidates = self.resolver.resolve(outputs, runtime_owned_paths)
+        else:
+            candidates = self.resolver.resolve(
+                outputs, runtime_owned_paths, flatten_nested_dirs=False,
+            )
         candidates, self.last_delivery_units = self.delivery_unit_resolver.resolve(
             candidates
         )
@@ -153,7 +160,7 @@ class OutputOrganizer:
 
             base_name = basenames[index]
             if self.delivery_directory is not None:
-                compact = self._compact_root(candidate)
+                compact = self._compact_root(candidate, owned_set=owned_set)
                 reserved = occupied | {
                     name.casefold() for other, name in enumerate(basenames) if other != index
                 }
@@ -216,11 +223,18 @@ class OutputOrganizer:
 
         return organized, candidates
 
-    def _compact_root(self, candidate: FinalContentCandidate) -> Path:
+    def _compact_root(
+        self, candidate: FinalContentCandidate, *, owned_set: set[Path] | None = None,
+    ) -> Path:
         """Select payload under a sole archive wrapper or repeated directory name."""
         root = candidate.content_root
         stem = self.resolver._archive_stem(candidate.source_archive).casefold()
         archive_wrapper = root == candidate.physical_root or root.name.casefold() == stem
+        if not self.flatten_nested_dirs:
+            if root != candidate.physical_root or not owned_set:
+                return root
+            if resolve_path(root) not in owned_set:
+                return root
         excluded = set(candidate.excluded_owned_outputs)
         while root.is_dir():
             children = list(root.iterdir())
@@ -232,6 +246,8 @@ class OutputOrganizer:
                     or not (archive_wrapper or child.name.casefold() == root.name.casefold())):
                 break
             root = child
+            if not self.flatten_nested_dirs:
+                return root
             archive_wrapper = root.name.casefold() == stem
         return root
 

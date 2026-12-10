@@ -625,6 +625,7 @@ def main() -> int:
         "--input", "--output", "--result", "--dry-run", "--members-file",
         "--batch-max-bytes", "--progress-jsonl", "--verify-no-wrapped-media", "--verify-ffprobe",
         "--auto-empty-folder-passwords", "--no-auto-empty-folder-passwords",
+        "--flatten-nested-dirs", "--no-flatten-nested-dirs",
         "--stego-password", "--password-file", "--password-env", "--fast-verify", "--skip-file-hashes",
     }
     if arguments[:1] == ["--machine-json"] or any(

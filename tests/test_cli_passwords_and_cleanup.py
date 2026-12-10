@@ -19,6 +19,14 @@ from zipfile import ZipFile
 
 import pan_machine
 from application.app_service import GameArchiveService
+from config.settings import Settings
+from execution.models import ExtractionPlan
+from extractor.attempt_workspace import AttemptWorkspace
+from extractor.embedded_validator import EmbeddedValidator
+from extractor.embedded_work import EmbeddedWork
+from extractor.extractor_models import ExtractionResult, ExtractionStatus
+from extractor.seven_zip import SevenZipExtractor
+from history.storage import HistoryStorage
 from organizer.models import ExtractionOutputSource
 from organizer.output_organizer import OutputOrganizer
 from password.models import PasswordCandidate, PasswordSource
@@ -84,9 +92,10 @@ class MachinePasswordAndCleanupTests(unittest.TestCase):
         return ["--input", str(source), "--output", str(self.root / label),
                 "--result", str(self.root / f"{label}.json"), "--progress-jsonl", progress, *flags]
 
-    def cli(self, source, label, *flags, expected=0, env=None, progress="-", persist=True, secrets=()):
+    def cli(self, source, label, *flags, expected=0, env=None, progress="-", persist=True, secrets=(),
+            entrypoint="main.py"):
         process = subprocess.run(
-            [sys.executable, "-B", str(ROOT / "main.py"),
+            [sys.executable, "-B", str(ROOT / entrypoint),
              *self.command(source, label, *flags, progress=progress)],
             cwd=self.root, env=self.env if env is None else env,
             text=True, capture_output=True, timeout=40, check=False,
@@ -794,3 +803,164 @@ class MachinePasswordAndCleanupTests(unittest.TestCase):
         with patch.object(fcntl, "ioctl", side_effect=OSError(errno.EOPNOTSUPP, "unsupported")):
             self.assertTrue(link_input(source, fallback, 0))
         self.assertTrue(source.samefile(fallback))
+
+    def test_layout_flag_preserves_archive_nesting_without_staging_wrappers(self):
+        archive = self.make_tree_archive("layout.7z", "Game", {"Game/Game/Game/play.exe": PAYLOAD})
+        for entrypoint in ("main.py", "pan_machine.py"):
+            for flags in ((), ("--flatten-nested-dirs",), ("--no-flatten-nested-dirs",)):
+                with self.subTest(entrypoint=entrypoint, flags=flags):
+                    preserve = flags == ("--no-flatten-nested-dirs",)
+                    label = f"{Path(entrypoint).stem}-{len(flags)}-{int(preserve)}"
+                    data = self.cli(archive, label, *flags, entrypoint=entrypoint)
+                    output = self.root / label
+                    expected = "Game/Game/Game/play.exe" if preserve else "Game/play.exe"
+                    self.assertEqual([str(output / expected)], data["files"])
+                    self.assertEqual(PAYLOAD, (output / expected).read_bytes())
+                    self.assertFalse((output / "input").exists())
+                    self.assertFalse(list(output.rglob(".gam-attempt-*")))
+                    layout = data["request"].get("options", {}).get("flatten_nested_dirs", True)
+                    self.assertEqual(not preserve, layout)
+
+    def test_recover_refuses_to_reuse_delivery_across_layout_modes(self):
+        archive = self.make_tree_archive("layout.7z", "Game", {"Game/Game/Game/play.exe": PAYLOAD})
+        for preserve in (False, True):
+            with self.subTest(preserve=preserve):
+                label = f"reuse-layout-{int(preserve)}"
+                flags = ("--no-flatten-nested-dirs",) if preserve else ()
+                original = self.cli(archive, label, *flags)
+                before = (self.root / f"{label}.json").read_bytes()
+                self.assertEqual(original, self.cli(archive, label, *flags, entrypoint="pan_machine.py"))
+                switched = ("--flatten-nested-dirs",) if preserve else ("--no-flatten-nested-dirs",)
+                rc, data, events = self.in_process(self.command(archive, label, *switched))
+                self.assertEqual(10, rc)
+                self.assertEqual("result_exists_review_required", data["code"])
+                self.assertEqual("FAILED", events[-1]["stage"])
+                self.assertEqual(before, (self.root / f"{label}.json").read_bytes())
+                delivered, = map(Path, original["files"])
+                self.assertEqual(PAYLOAD, delivered.read_bytes())
+
+    def test_failed_password_zero_byte_outputs_cannot_enter_successful_delivery(self):
+        archive = self.make_tree_archive("M4172.7z", "Game", {
+            "Game/M4172.jpg": PAYLOAD,
+            "Game/legit_empty.txt": b"",
+        }, password=ENV_PASSWORD)
+        source_hash = hashlib.sha256(archive.read_bytes()).digest()
+        extract = SevenZipExtractor.extract
+        failed_outputs = []
+
+        def extract_with_stale_fixture(extractor, plan, password=None, **options):
+            if password == ENV_PASSWORD:
+                self.assertTrue(failed_outputs)
+                self.assertTrue(all(not os.path.lexists(path) for path in failed_outputs))
+                self.assertNotIn(plan.output_path, failed_outputs)
+            result = extract(extractor, plan, password=password, **options)
+            if password == WRONG_PASSWORD:
+                self.assertIs(result.status, ExtractionStatus.WRONG_PASSWORD)
+                failed_outputs.append(plan.output_path)
+                (plan.output_path / "M4172.jpg").write_bytes(b"")
+                (plan.output_path / "failed_empty.txt").touch()
+            return result
+
+        env = dict(self.env, **{VARIABLE: f"{WRONG_PASSWORD}\n{ENV_PASSWORD}"})
+        with patch.object(SevenZipExtractor, "extract", extract_with_stale_fixture):
+            rc, summary, events = self.in_process(
+                self.command(archive, "isolated-success", "--password-env", VARIABLE), env=env,
+            )
+        self.assertEqual(0, rc, summary)
+        self.assertEqual("COMPLETED", events[-1]["stage"])
+        self.assert_stats(summary, cli_env=(2, 2))
+        self.assertEqual(1, len(failed_outputs))
+        output = self.root / "isolated-success"
+        self.assertEqual(PAYLOAD, (output / "Game" / "M4172.jpg").read_bytes())
+        self.assertEqual(b"", (output / "Game" / "legit_empty.txt").read_bytes())
+        manifest = json.loads((self.root / "isolated-success.json").read_text(encoding="utf-8"))["manifest"]
+        self.assertEqual({"M4172.jpg": len(PAYLOAD), "legit_empty.txt": 0},
+                         {Path(file["path"]).name: file["size"] for file in manifest})
+        self.assertFalse(list(output.rglob("*_password_attempt_*")))
+        self.assertFalse(list(output.rglob(".gam-attempt-*")))
+        self.assertFalse(list(output.rglob("failed_empty.txt")))
+        self.assertFalse(list(self.root.glob(".gam-work-*")))
+        self.assertEqual(source_hash, hashlib.sha256(archive.read_bytes()).digest())
+
+    def test_attempt_workspace_rejects_existing_non_directory_and_foreign_result(self):
+        plan = ExtractionPlan(self.source / "fixture.zip", "ZIP", ToolName.SEVEN_ZIP,
+                              self.source / "extracted")
+        foreign = self.root / "outside"
+        foreign.mkdir()
+        marker = foreign / "keep.txt"
+        marker.write_bytes(PAYLOAD)
+        attempts = AttemptWorkspace(self.fail)
+
+        def replace_result_path(active):
+            return ExtractionResult(True, "fixture", foreign, status=ExtractionStatus.SUCCESS)
+
+        def create_file_instead_of_directory(active):
+            active.output_path.touch()
+            return ExtractionResult(True, "fixture", active.output_path, status=ExtractionStatus.SUCCESS)
+
+        def create_link_instead_of_directory(active):
+            active.output_path.symlink_to(foreign, target_is_directory=True)
+            return ExtractionResult(True, "fixture", active.output_path, status=ExtractionStatus.SUCCESS)
+
+        adapters = [replace_result_path, create_file_instead_of_directory]
+        if os.name != "nt":
+            adapters.append(create_link_instead_of_directory)
+        for adapter in adapters:
+            with self.subTest(adapter=adapter.__name__):
+                result = attempts.run(adapter, plan)
+                self.assertIs(ExtractionStatus.FAILED, result.status)
+                self.assertIsNone(result.output_path)
+                self.assertFalse(list(self.source.glob(".gam-attempt-*")))
+        self.assertEqual(PAYLOAD, marker.read_bytes())
+
+    def test_service_cleans_empty_attempt_wrappers_after_successful_delivery(self):
+        archive = self.make_archive("direct.7z")
+        with patch.dict(os.environ, self.env, clear=True):
+            service = GameArchiveService(
+                settings=Settings(seven_zip_path=Path(self.seven_zip)),
+                history_storage=HistoryStorage(self.runtime / "direct-history.json"),
+                log_directory=self.runtime / "logs",
+            )
+            report = service.execute_task(archive)
+        self.assertFalse(report.failure_details)
+        self.assertFalse(report.residual_internal_directories)
+        delivered, = report.output_paths
+        self.assertEqual(PAYLOAD, (Path(delivered) / "payload.txt").read_bytes())
+        self.assertFalse(list(self.source.glob(".gam-attempt-*")))
+
+    def test_embedded_validator_rejects_unlisted_file_after_native_crc_pass(self):
+        archive = self.source / "carved.zip"
+        with ZipFile(archive, "w") as fixture:
+            fixture.writestr("payload.txt", PAYLOAD)
+            fixture.writestr("legit_empty.txt", b"")
+        plan = ExtractionPlan(archive, "ZIP", ToolName.SEVEN_ZIP, self.root / "validated")
+        with patch.dict(os.environ, self.env, clear=True):
+            service = GameArchiveService(settings=Settings(seven_zip_path=Path(self.seven_zip)))
+            coordinator = service.task_executor.coordinator
+            work = EmbeddedWork(disk_reserve_bytes=0)
+            validator = EmbeddedValidator(coordinator, work)
+            attempts = AttemptWorkspace(self.fail)
+            clean = attempts.run(validator, plan)
+            self.assertIs(ExtractionStatus.SUCCESS, clean.status)
+            self.assertEqual(b"", (clean.output_path / "legit_empty.txt").read_bytes())
+            attempts.close()
+
+            run = work.run
+            added = []
+
+            def inject_unlisted(command, *args, **kwargs):
+                code, text = run(command, *args, **kwargs)
+                if command[1] == "x" and code == 0:
+                    target = next(Path(arg[2:]) for arg in command if arg.startswith("-o"))
+                    (target / "unlisted.txt").touch()
+                    added.append(target)
+                return code, text
+
+            with patch.object(work, "run", side_effect=inject_unlisted):
+                invalid = attempts.run(validator, plan)
+            self.assertEqual(1, len(added))
+            self.assertIs(ExtractionStatus.FAILED, invalid.status)
+            self.assertIsNone(invalid.output_path)
+            self.assertEqual("corrupt_archive", invalid.error_reason_code)
+            self.assertEqual("OUTPUT_MANIFEST_MISMATCH", invalid.stage_diagnostics[-1].error_type)
+            self.assertFalse(added[0].parent.exists())

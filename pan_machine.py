@@ -575,6 +575,7 @@ def execute(source, inputs, request, output, args, settings, members, on_progres
         settings=settings, history_storage=HistoryStorage(publish / "history.json"),
         log_directory=publish / "logs",
         output_organizer=OutputOrganizer(delivery_directory=publish,
+                                         flatten_nested_dirs=args.flatten_nested_dirs,
                                          verify_file_hashes=not args.fast_verify,
                                          reserved_delivery_names=frozenset({
                                              ".gam-owned", "history.json", "history.json.lock", "logs",
@@ -749,6 +750,8 @@ def run_request(args, source, output, result, result_before, inputs, on_progress
         options["auto_empty_folder_passwords"] = True if args.auto_empty_folder_passwords else False
     if args.fast_verify:
         options["fast_verify"] = True
+    if not args.flatten_nested_dirs:
+        options["flatten_nested_dirs"] = False
     if options:
         request["options"] = options
     stats = active_password_stats.get() or PasswordStats()
@@ -838,6 +841,11 @@ def main(argv=None):
     parser.add_argument("--progress-jsonl", help="Write a fresh progress file, or use '-' for stderr")
     parser.add_argument("--fast-verify", "--skip-file-hashes", action="store_true",
                         help="Verify delivered paths, counts and sizes without per-file SHA-256")
+    parser.add_argument("--flatten-nested-dirs", action=argparse.BooleanOptionalAction,
+                        default=True,
+                        help=("Collapse repeated single-child directory names in full deliveries "
+                              "(default); --no-flatten-nested-dirs preserves archive nesting. "
+                              "GAM staging wrappers are removed in either mode."))
     parser.add_argument("--verify-no-wrapped-media", action="store_true",
                         help="Inspect the delivered output for archives disguised as media")
     parser.add_argument("--verify-ffprobe", action="store_true",

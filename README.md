@@ -84,6 +84,13 @@ python main.py --input archive.7z --output extracted --result result.json --pass
 - `--fast-verify` (alias `--skip-file-hashes`) verifies delivered paths, file counts and sizes and reports how many per-file hashes it skipped. Input archive checks and archive extraction checks still run. Fast verification cannot detect content edits that preserve a file's size. It also retains separate deliveries that would require content hashes to prove they are duplicates.
 - Full-archive delivery removes the staging wrapper and can collapse a sole archive-stem wrapper and consecutive same-name folders. A sibling file or a case-insensitive destination collision preserves the wrapper. Member selection retains the requested relative paths.
 
+**Full-delivery directory layout.** The machine CLI enables
+`--flatten-nested-dirs` by default. Use `--no-flatten-nested-dirs`
+to retain repeated single-child directories supplied by the archive.
+GAM's own staging directories are not part of either delivery, and
+member selection still preserves the requested relative paths.
+关闭拍平请用 `--no-flatten-nested-dirs`，不会保留 GAM 暂存外壳。
+
 ## Running from source
 
 Python 3.10+ is required. CLI runs with standard library only; install `PySide6` for the modern Fluent GUI:

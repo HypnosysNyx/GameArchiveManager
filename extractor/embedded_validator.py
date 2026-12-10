@@ -1,20 +1,24 @@
 """Validate the exact carved start using installed 7-Zip and full extraction."""
 
 import re
+import stat
 
 from application.error_classification import classify_7zip_failure, classify_outcome
 from cleanup.runtime_tracker import register_created_directory
 from extractor.embedded_work import EmbeddedIncomplete
 from extractor.extractor_models import ExtractionResult, ExtractionStageDiagnostic, ExtractionStatus
 from extractor.seven_zip import SevenZipExtractor
-from security.archive_content_inspector import ArchiveContentInspector
+from security.archive_content_inspector import ArchiveContentInspector, _parse_capacity_listing
 from tools.models import ToolName
 
 
 class EmbeddedValidator:
     # Only these fixed codes may cross the tool-output diagnostic boundary.
     VALIDATION_STAGES = frozenset({"LISTING", "DATA_EXTRACTION"})
-    FAILURE_CODES = frozenset({"TOOL_NONZERO", "ARCHIVE_START_REJECTED", "UNSAFE_CONTENT"})
+    FAILURE_CODES = frozenset({
+        "TOOL_NONZERO", "ARCHIVE_START_REJECTED", "UNSAFE_CONTENT",
+        "OUTPUT_MANIFEST_MISMATCH",
+    })
 
     def __init__(self, coordinator, work):
         self.coordinator = coordinator
@@ -53,6 +57,14 @@ class EmbeddedValidator:
         with plan.archive_path.open("r+b") as carved:
             carved.truncate(int(physical[1]))
         entries = re.sub(r"(?m)^Warnings: \d+\s*$", "", entries)
+        listed_files = [
+            (member.path.replace("\\", "/").rstrip("/"), member.size_bytes)
+            for member in _parse_capacity_listing(text) if not member.is_dir
+        ]
+        expected_files = dict(listed_files)
+        if len(expected_files) != len(listed_files):
+            return self._failure("ambiguous archive files", password, "LISTING",
+                                 "OUTPUT_MANIFEST_MISMATCH")
         inspector = ArchiveContentInspector()
         content = inspector._parse_seven_zip_listing(entries.lstrip("\r\n"))
         info = self.coordinator.analyzer.analyze(plan.archive_path)
@@ -74,7 +86,20 @@ class EmbeddedValidator:
         if code:
             return self._failure(text, password, "DATA_EXTRACTION", exit_code=code)
         monitor()
-        # x exit 0 verifies actual data/CRC. A successful listing never suffices.
+        actual_files = {}
+        for path in plan.output_path.rglob("*"):
+            self.work.check()
+            metadata = path.lstat()
+            if stat.S_ISDIR(metadata.st_mode):
+                continue
+            if not stat.S_ISREG(metadata.st_mode):
+                return self._failure("extracted entry is not a regular file", password,
+                                     "DATA_EXTRACTION", "OUTPUT_MANIFEST_MISMATCH")
+            actual_files[path.relative_to(plan.output_path).as_posix()] = metadata.st_size
+        if actual_files != expected_files:
+            return self._failure("extracted files differ from listing", password,
+                                 "DATA_EXTRACTION", "OUTPUT_MANIFEST_MISMATCH")
+        # x exit 0 verifies data/CRC; the manifest rejects unlisted files.
         return ExtractionResult(True, "embedded data validation succeeded",
             plan.output_path, tool_used=ToolName.SEVEN_ZIP, status=ExtractionStatus.SUCCESS,
             stage_diagnostics=[ExtractionStageDiagnostic("DATA_EXTRACTION",
@@ -87,6 +112,8 @@ class EmbeddedValidator:
         if password is None and status is ExtractionStatus.WRONG_PASSWORD:
             status = ExtractionStatus.PASSWORD_REQUIRED
         reason_code = code if status is ExtractionStatus.FAILED else status.value
+        if code == "OUTPUT_MANIFEST_MISMATCH":
+            reason_code = "corrupt_archive"
         outcome = (
             classify_7zip_failure(exit_code, text, code=reason_code) if exit_code is not None
             else classify_outcome(code=reason_code, message=text)

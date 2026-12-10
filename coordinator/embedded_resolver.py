@@ -1,16 +1,13 @@
 """Resolve provisional candidates without losing their original host context."""
 
-import shutil
-import tempfile
 import time
 from dataclasses import replace
-from pathlib import Path
 
 from analyzer.embedded_detector import EmbeddedDiagnosticReason
 from application.error_classification import classify_outcome
-from cleanup.runtime_tracker import register_created_directory
 from coordinator.models import CoordinatorResult
 from execution.output_paths import OutputPathGenerator
+from extractor.attempt_workspace import AttemptWorkspace
 from extractor.embedded_work import EmbeddedWork, EmbeddedIncomplete
 from extractor.embedded_validator import EmbeddedValidator
 from extractor.extractor_models import ExtractionResult, ExtractionStageDiagnostic, ExtractionStatus as Status
@@ -32,7 +29,7 @@ class EmbeddedResolver:
         self.validator = coordinator.embedded_validator or EmbeddedValidator(coordinator, self.work)
         self.automatic = self.manual = 0
         self.unresolved = []
-        self.directories = []
+        self.attempts = AttemptWorkspace(steps.append)
         self.diagnostics = []
         # One latest validator status per candidate; detector caps candidates at 8.
         self.candidate_statuses = {}
@@ -68,11 +65,7 @@ class EmbeddedResolver:
                 ),
                 control_action="CANCEL_TASK" if str(error) == "CANCELLED" else "")
         finally:
-            # These exact directories were minted by this attempt, never inferred
-            # from existing output names or from a user-provided path.
-            for directory in self.directories:
-                if directory.is_dir() and not directory.is_symlink():
-                    shutil.rmtree(directory)
+            self.attempts.close()
 
     def _run(self):
         detector = self.owner.analyzer.embedded_detector
@@ -81,10 +74,9 @@ class EmbeddedResolver:
         for candidate in detector.iter_candidates(self.plan.archive_path,
                                                    cancelled=self._scan_check):
             self.work.check()
-            directory = Path(tempfile.mkdtemp(prefix=".gam_candidate_",
-                                               dir=self.plan.archive_path.parent))
-            self.directories.append(directory)
-            register_created_directory(directory)
+            directory = self.attempts.scratch(
+                self.plan.archive_path.parent, prefix=".gam_candidate_",
+            )
             carve = replace(self.plan, output_path=directory / "carve",
                 embedded_offset=candidate.offset, embedded_container_format=candidate.format)
             carved = self.owner.embedded_extractor.extract(carve, work=self.work)
@@ -108,6 +100,7 @@ class EmbeddedResolver:
                     status=Status.FAILED, stage_diagnostics=self.diagnostics.copy(),
                     embedded_host=self.plan.archive_path, embedded_offset=candidate.offset,
                     embedded_format=candidate.format, embedded_validation_state="FAILED")
+                self.attempts.discard(directory)
                 continue
             plan = replace(plan, output_path=directory / "content", fallback_tools=[],
                 embedded_offset=candidate.offset, embedded_container_format=candidate.format)
@@ -129,7 +122,7 @@ class EmbeddedResolver:
             if result.status in (Status.PASSWORD_REQUIRED, Status.WRONG_PASSWORD):
                 self.unresolved.append(plan)
             else:
-                shutil.rmtree(directory)
+                self.attempts.discard(directory)
         diagnostic = detector.last_diagnostic
         if diagnostic and diagnostic.reason in (
             EmbeddedDiagnosticReason.SCAN_LIMIT_REACHED,
@@ -192,9 +185,12 @@ class EmbeddedResolver:
 
     def _try(self, plan, password=None):
         self.work.check(plan.archive_path.parent)
-        attempt = replace(plan, output_path=OutputPathGenerator.next_available(plan.output_path))
+        # The carve remains private input. The actual write gets a different
+        # private tree even when the previous try failed before mkdir.
+        intended = OutputPathGenerator.next_available(self.plan.output_path)
+        attempt = replace(plan, output_path=intended)
         try:
-            result = self.validator(attempt, password=password)
+            result = self.attempts.run(self.validator, attempt, password=password)
         except EmbeddedIncomplete:
             raise
         except (OSError, ValueError):
@@ -205,12 +201,8 @@ class EmbeddedResolver:
         if result.status is Status.SUCCESS:
             safety = self.owner.extraction_safety_checker.check(result.output_path)
             if not safety.safe:
+                self.attempts.discard_output(result.output_path)
                 result = ExtractionResult(False, "candidate output safety rejected", status=Status.FAILED)
-        if result.status is not Status.SUCCESS and attempt.output_path.is_dir():
-            # Retain only the carve for manual recovery, not partial plaintext
-            # from each rejected password/data pass.
-            if not attempt.output_path.is_symlink():
-                shutil.rmtree(attempt.output_path)
         stage = "EMBEDDED_VALIDATION"
         error_code = ""
         if result.stage_diagnostics:
@@ -238,26 +230,16 @@ class EmbeddedResolver:
         self.work.check()
         if self._identity() != self.snapshot:
             raise EmbeddedIncomplete("SOURCE_CHANGED")
-        output = OutputPathGenerator.next_available(self.plan.output_path)
-        # mkdir is exclusive: never merge with or overwrite an existing output.
-        output.mkdir(exist_ok=False)
-        register_created_directory(output)
-        try:
-            for child in result.output_path.iterdir():
-                self.work.check()
-                shutil.move(str(child), str(output / child.name))
-        except (OSError, EmbeddedIncomplete):
-            # Retain remaining validated content if promotion is interrupted.
-            directory = next(d for d in self.directories if d in result.output_path.parents)
-            self.directories.remove(directory)
-            raise EmbeddedIncomplete("PROMOTION_INCOMPLETE") from None
-        result = replace(result, output_path=output,
+        # Keep the complete tree instead of merging it into another directory.
+        result = replace(result,
             embedded_host=self.plan.archive_path, embedded_offset=plan.embedded_offset,
             embedded_format=plan.detected_format, embedded_validation_state="DATA_VALIDATED")
         self.steps.append(f"候选 offset={plan.embedded_offset}, format={plan.detected_format}: DATA_VALIDATED")
         final = self.owner._validate_success_result(self.plan.archive_path, result, self.steps,
             manual_password_attempt_count=self.manual, manual_password_used=manual,
             password_recovery_result="SUCCESS" if manual else "")
-        if final.success and password and self.store is not None:
-            self.store.add_verified(password)
+        if final.success:
+            if password and self.store is not None:
+                self.store.add_verified(password)
+            self.attempts.keep(result.output_path)
         return final

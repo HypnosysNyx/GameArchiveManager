@@ -916,12 +916,12 @@ class GameArchiveService:
         )
         authorized = {candidate.path for candidate in candidates}
         residuals = [
-            self._residual(path, "ORPHANED_TEMP: DELIVERY_PENDING")
+            self._residual(tracker.residual_payload(path), "ORPHANED_TEMP: DELIVERY_PENDING")
             for path in preserved_owned_paths
             if path.exists()
         ]
         residuals.extend(
-            self._residual(path, "ORPHANED_TEMP: SAFETY_VALIDATION_REJECTED")
+            self._residual(tracker.residual_payload(path), "ORPHANED_TEMP: SAFETY_VALIDATION_REJECTED")
             for path in cleanup_paths
             if path not in authorized and path.exists()
         )
@@ -934,7 +934,7 @@ class GameArchiveService:
             except (OSError, ValueError) as error:
                 residuals.append(
                     self._residual(
-                        candidate.path,
+                        tracker.residual_payload(candidate.path),
                         f"ORPHANED_TEMP: CLEANUP_{type(error).__name__}",
                     )
                 )
@@ -975,7 +975,7 @@ class GameArchiveService:
         reason: str,
     ) -> list[ResidualInternalDirectory]:
         return [
-            GameArchiveService._residual(path, reason)
+            GameArchiveService._residual(tracker.residual_payload(path), reason)
             for path in tracker.top_level_directories()
         ]
 
