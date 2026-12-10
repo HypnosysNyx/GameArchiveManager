@@ -232,6 +232,7 @@ class GameArchiveService:
         verify_no_wrapped_media: bool | None = None,
         use_ffprobe: bool = False,
         additional_password_candidates: list[PasswordCandidate] | None = None,
+        validate_report: Callable[[dict], None] | None = None,
     ) -> TaskReport:
         """Run the ordinary recursive workflow with optional JSONL and final verification."""
         requested = Path(task_path).expanduser().resolve()
@@ -268,6 +269,7 @@ class GameArchiveService:
                     or progress_jsonl_callback is not None
                 ) else None, process_all_inputs, content_selection_callback,
                 manual_password_callback, cancelled, verify or use_ffprobe, use_ffprobe,
+                validate_report=validate_report,
             )
             outcome = self._task_outcome(report)
             report = replace(report, **outcome.fields())
@@ -293,6 +295,7 @@ class GameArchiveService:
     def _execute_task(
         self, task_path, progress_callback, process_all_inputs, content_selection_callback,
         manual_password_callback, cancelled, verify_wrapped_media, use_ffprobe,
+        validate_report: Callable[[dict], None] | None = None,
     ) -> TaskReport:
         """Execute one task and apply run-owned temporary-directory rules."""
         store = getattr(self, "session_password_store", None)
@@ -523,6 +526,8 @@ class GameArchiveService:
                     f"reason={failure_reason}"
                 )
 
+            if validate_report is not None:
+                validate_report({"output_paths": report.output_paths})
             report = _redact(report, secrets)
             try:
                 self._save_history(task, report, datetime.now().astimezone())

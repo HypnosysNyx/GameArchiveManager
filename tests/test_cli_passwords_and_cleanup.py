@@ -588,6 +588,33 @@ class MachinePasswordAndCleanupTests(unittest.TestCase):
         self.cli(archive, "sensitive", "--dry-run", "--password-env", VARIABLE, expected=20,
                  env=dict(self.env, **{VARIABLE: secret}), persist=False, secrets=(secret,))
 
+    def test_review_password_file_ignores_schema_collisions_but_checks_dynamic_paths(self):
+        passwords = self.root / "candidates.dat"
+        passwords.write_text("123\nok\nstatus\nsuccess\nverified_extraction\n", encoding="utf-8")
+        archive = self.make_archive("ordinary.7z", "123")
+        data = self.cli(archive, "short-values", "--password-file", str(passwords))
+        self.assertEqual("verified_extraction", data["code"])
+        self.assert_delivery(data, self.root / "short-values")
+
+        pan_machine.require_secret_free(
+            {"status": "success", "code": "verified_extraction",
+             "error_class": "ok", "manifest": [{"path": "payload.txt", "sha256": "123" + "a" * 61}],
+             "request": {"options": {"members_sha256": "123" + "b" * 61, "fast_verify": True}}},
+            {"status", "success", "verified_extraction", "ok", "a", "123", ""},
+        )
+        with self.assertRaisesRegex(pan_machine.SensitiveResult, "sensitive_result"):
+            pan_machine.require_secret_free({"request": {"options": {"root": "123/file.txt"}}}, {"123"})
+
+        exposed = self.source / "layout.zip"
+        with ZipFile(exposed, "w") as bundle:
+            bundle.writestr("ok/file.txt", PAYLOAD)
+        for label, flags in (("blocked-inspection", ("--dry-run",)), ("blocked-delivery", ())):
+            with self.subTest(flags=flags):
+                refused = self.cli(exposed, label, "--password-file", str(passwords), *flags,
+                                   expected=20, persist=False)
+                self.assertEqual("sensitive_result", refused["code"])
+                self.assertFalse((self.root / label).exists())
+
     def test_review_full_result_screening_runs_before_any_delivery_is_published(self):
         archive = self.make_archive("ordinary.7z")
         secret = "synthetic-hidden-finding"
@@ -613,7 +640,7 @@ class MachinePasswordAndCleanupTests(unittest.TestCase):
     def test_review_recovery_refuses_secret_in_saved_paths_and_extra_fields(self):
         archive = self.make_archive("demo.7z")
         secret = "synthetic-hidden-recovery"
-        for label, location in (("path", "manifest"), ("hidden", "extra"), ("key", "key")):
+        for label, location in (("path", "manifest"), ("hidden", "extra"), ("status", "nested-status")):
             with self.subTest(location=location):
                 data = self.cli(archive, label)
                 if location == "manifest":
@@ -622,8 +649,8 @@ class MachinePasswordAndCleanupTests(unittest.TestCase):
                     old.rename(new)
                     data["files"][0] = str(new)
                     data["manifest"][0]["path"] = str(new)
-                elif location == "key":
-                    data["extra"] = [{secret: "value"}]
+                elif location == "nested-status":
+                    data["extra"] = [{"status": f"prefix-{secret}-suffix"}]
                 else:
                     data["extra"] = {"nested": [f"prefix-{secret}-suffix"]}
                 result = self.root / f"{label}.json"
@@ -704,6 +731,24 @@ class MachinePasswordAndCleanupTests(unittest.TestCase):
         self.assertEqual("success", data["status"])
         self.assertFalse(any(event["event"] == "finished" for event in events))
         full = json.loads((self.root / "broken-progress.json").read_text(encoding="utf-8"))
+        self.assertEqual(PAYLOAD, Path(full["files"][0]).read_bytes())
+
+    def test_review_broken_intermediate_stream_does_not_abort_delivery(self):
+        archive = self.make_archive("demo.7z")
+        attempted = []
+
+        def broken(stream, event):
+            attempted.append(event["event"])
+            raise BrokenPipeError(errno.EPIPE, "injected intermediate frame failure")
+
+        with patch("pan_machine.write_event", side_effect=broken):
+            rc, data, events = self.in_process(self.command(archive, "broken-stream"))
+        self.assertEqual(0, rc)
+        self.assertEqual("success", data["status"])
+        self.assertEqual(1, len(attempted))
+        self.assertNotEqual("finished", attempted[0])
+        self.assertEqual([], events)
+        full = json.loads((self.root / "broken-stream.json").read_text(encoding="utf-8"))
         self.assertEqual(PAYLOAD, Path(full["files"][0]).read_bytes())
 
     def test_review_external_process_environment_is_sanitized_and_restored(self):

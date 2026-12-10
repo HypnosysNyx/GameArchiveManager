@@ -34,20 +34,37 @@ class SensitiveResult(MachineError):
 
 
 def require_secret_free(data, secrets):
-    if not secrets:
+    patterns = [
+        re.escape(secret) if len(secret) >= 4 else rf"(?<!\w){re.escape(secret)}(?!\w)"
+        for secret in sorted(secrets, key=len, reverse=True) if secret
+    ]
+    if not patterns:
         return
-    matcher = re.compile("|".join(re.escape(secret) for secret in sorted(secrets, key=len, reverse=True)))
+    matcher = re.compile("|".join(patterns))
+    envelope_tokens = {"status", "code", "error_class", "error_reason_code", "error_type"}
 
-    def contains_secret(item):
+    def contains_secret(item, *, envelope=False):
+        if isinstance(item, os.PathLike):
+            item = os.fspath(item)
         if isinstance(item, str):
             return matcher.search(item) is not None
         if isinstance(item, dict):
-            return any(contains_secret(key) or contains_secret(value) for key, value in item.items())
+            for key, value in item.items():
+                if isinstance(value, str):
+                    if envelope and key in envelope_tokens and value.isidentifier():
+                        continue
+                    if key in {"sha256", "members_sha256"} and re.fullmatch(r"[0-9a-fA-F]{64}", value):
+                        continue
+                # Numeric and boolean metadata (including stats and options)
+                # do not match; dynamic strings under those objects still do.
+                if contains_secret(value):
+                    return True
+            return False
         if isinstance(item, (list, tuple)):
             return any(contains_secret(value) for value in item)
         return False
 
-    if contains_secret(data):
+    if contains_secret(data, envelope=True):
         raise SensitiveResult("sensitive_result")
 
 
@@ -586,6 +603,7 @@ def execute(source, inputs, request, output, args, settings, members, on_progres
         process_all_inputs=True,
         content_selection_callback=lambda units: list(range(len(units))),
         use_ffprobe=args.verify_ffprobe,
+        validate_report=validate_result,
         **options,
     )
     if report.failed_count or report.success_count < 1 or report.delivery_status != "DELIVERED":
@@ -669,15 +687,20 @@ def run(args):
 
     with progress as stream:
         last_percent = 0
+        progress_failed = False
 
         def on_progress(event):
-            nonlocal last_percent
+            nonlocal last_percent, progress_failed
             # Service completion precedes manifest verification and result persistence.
-            if event["event"] != "finished":
+            if event["event"] != "finished" and not progress_failed:
                 percent = event["percent"]
                 if percent is not None and 0 <= percent < 100:
                     last_percent = percent
-                write_event(stream, event)
+                try:
+                    write_event(stream, event)
+                except OSError:
+                    # Do not let a failed diagnostic sink change the delivery outcome.
+                    progress_failed = True
 
         try:
             candidates, password_file = cli_password_candidates(args)
@@ -689,7 +712,7 @@ def run(args):
                 )
         except (Exception, KeyboardInterrupt) as error:
             data = exception_failure(error)
-        if stream is not None:
+        if stream is not None and not progress_failed:
             with contextlib.suppress(OSError):
                 write_event(stream, terminal_event(data, last_percent))
         return data
@@ -780,7 +803,7 @@ def run_request(args, source, output, result, result_before, inputs, on_progress
                     workspace, links = workspace_scope.enter_context(
                         extraction_workspace(output, on_progress=on_progress),
                     )
-                    data = execute(*arguments, workspace=workspace, links=links)
+                    data = execute(*arguments, workspace=workspace, links=links, validate_result=validate_result)
                     if any(digest(path) != expected for path, expected in links.items()):
                         raise MachineError("input_changed")
                     if data["status"] == "success":
