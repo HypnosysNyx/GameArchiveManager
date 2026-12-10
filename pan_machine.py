@@ -10,10 +10,14 @@ import stat
 import sys
 import tempfile
 import warnings
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
 from application.error_classification import classify_outcome
+from cleanup.staging import link_input, remove_owned_tree
+from password.models import PasswordCandidate, PasswordSource
+from password.statistics import PasswordStats, active_password_stats, register_candidates
 
 
 class MachineError(Exception):
@@ -36,11 +40,14 @@ def exception_failure(error):
     return failure("gam_error", outcome=classify_outcome(error=error), error_type=type(error).__name__)
 
 
-def terminal_event(data):
+def terminal_event(data, last_percent=0):
+    completed = data["status"] == "success"
     return {
         "ts": datetime.now(timezone.utc).isoformat(), "event": "finished",
-        "stage": "COMPLETED", "percent": 100, "archive": None,
-        "message": "Request finished" if data["status"] == "success" else "Request failed",
+        "stage": "COMPLETED" if completed else "FAILED",
+        "percent": 100 if completed else last_percent, "archive": None,
+        "status": "completed" if completed else "failed",
+        "message": "Request finished" if completed else "Request failed",
         **{key: data[key] for key in ("error_class", "retryable", "error_reason_code")},
     }
 
@@ -236,9 +243,7 @@ def machine_settings(args, output):
         warnings.simplefilter("ignore", UserWarning)
         config = ConfigLoader(default_config_path()).load()
     seven_zip = os.environ.get("SEVEN_ZIP")
-    existing = output.parent
-    while not existing.exists():
-        existing = existing.parent
+    existing = existing_parent(output)
     return Settings(
         seven_zip_path=Path(seven_zip) if seven_zip else config.seven_zip_path,
         auto_try_password=config.auto_try_password,
@@ -255,84 +260,159 @@ def machine_settings(args, output):
     )
 
 
-def copy_inputs(inputs, request, work):
+def password_lines(raw):
+    """Split only LF and CRLF without changing password characters."""
+    lines = raw.split("\n")
+    lines = [line.removesuffix("\r") for line in lines[:-1]] + lines[-1:]
+    if any("\x00" in line or "\r" in line for line in lines):
+        raise MachineError("invalid_password_line")
+    return [line for line in lines if line != ""]
+
+
+def cli_password_candidates(args):
+    candidates = []
+    password_file = None
+    if args.password_file is not None:
+        password_file = Path(args.password_file).expanduser()
+        try:
+            if not stat.S_ISREG(password_file.stat().st_mode):
+                raise MachineError("password_file_unreadable")
+            with password_file.open(encoding="utf-8-sig", newline="") as stream:
+                values = password_lines(stream.read())
+        except FileNotFoundError:
+            raise MachineError("password_file_not_found") from None
+        except OSError:
+            raise MachineError("password_file_unreadable") from None
+        except UnicodeError:
+            raise MachineError("password_file_invalid_encoding") from None
+        candidates.extend(PasswordCandidate(value, PasswordSource.CLI_FILE) for value in values)
+    if args.password_env is not None:
+        raw = os.environ.get(args.password_env)
+        if raw is None:
+            raise MachineError("password_env_unset")
+        values = password_lines(raw)
+        if not values:
+            raise MachineError("password_env_empty")
+        candidates.extend(PasswordCandidate(value, PasswordSource.CLI_ENV) for value in values)
+    return candidates, password_file
+
+
+def stage_inputs(inputs, request, work, links):
     for path, entry in zip(inputs, request["files"]):
-        if shutil.disk_usage(work).free < path.stat().st_size + 64 * 1024**2:
-            raise MachineError("insufficient_disk")
+        metadata = path.lstat()
+        if is_link(metadata) or not stat.S_ISREG(metadata.st_mode):
+            raise MachineError("input_changed")
         staged = work / entry["name"]
         staged.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(path, staged)
-        if digest(staged) != entry["sha256"]:
+        if link_input(path, staged, getattr(metadata, "st_file_attributes", 0)):
+            links[staged] = entry["sha256"]
+        else:
+            if shutil.disk_usage(work).free < metadata.st_size + 64 * 1024**2:
+                raise MachineError("insufficient_disk")
+            with path.open("rb") as source, staged.open("xb") as destination:
+                shutil.copyfileobj(source, destination)
+        if is_link(staged.lstat()) or digest(staged) != entry["sha256"]:
             raise MachineError("input_changed")
 
 
-def execute(source, inputs, request, output, args, settings, members, on_progress, candidates):
+def existing_parent(path):
+    parent = path.parent
+    while not parent.exists():
+        parent = parent.parent
+    return parent
+
+
+@contextlib.contextmanager
+def extraction_workspace(output):
+    parent = existing_parent(output)
+    root = Path(tempfile.mkdtemp(prefix=".gam-work-", dir=parent))
+    links = {}
+    try:
+        yield root, links
+    finally:
+        remove_owned_tree(root)
+
+
+def publish_delivery(publish, output, rollback):
+    parents = []
+    parent = output.parent
+    while not parent.exists():
+        parents.append(parent)
+        parent = parent.parent
+    for parent in reversed(parents):
+        try:
+            parent.mkdir()
+        except FileExistsError:
+            continue
+        rollback.callback(remove_empty_directory, parent)
+    try:
+        output.mkdir(mode=0o700)
+    except FileExistsError as error:
+        raise MachineError("output_exists_review_required") from error
+    rollback.callback(remove_owned_tree, output)
+    for path in publish.iterdir():
+        path.rename(output / path.name)
+
+
+def remove_empty_directory(path):
+    try:
+        path.rmdir()
+    except OSError:
+        pass
+
+
+def execute(source, inputs, request, output, args, settings, members, on_progress, candidates,
+            workspace=None, links=None):
     from application.app_service import GameArchiveService
     from history.storage import HistoryStorage
-    from scanner.archive_finder import ArchiveFinder, ArchiveScanMode
 
-    class PreserveService(GameArchiveService):
+    class WorkspaceService(GameArchiveService):
         def _cleanup_successful_run(self, *args, **kwargs):
+            # The machine workspace owns all intermediates and cleans them together.
             return []
 
-    if args.dry_run or members is not None:
-        root = source if source.is_dir() else source.parent
-        archive = source
-        if source.is_dir():
-            archives = ArchiveFinder().find(source, scan_mode=ArchiveScanMode.INITIAL_SCAN)
-            if len(archives) != 1:
-                raise MachineError("single_archive_required")
-            archive = archives[0].file_path
+    options = dict(progress_jsonl_callback=on_progress, additional_password_candidates=candidates)
+    root = source if source.is_dir() else source.parent
+    if args.dry_run:
+        archive = single_archive(source)
         service = GameArchiveService(settings=settings)
-        options = dict(
-            task_root=root, progress_jsonl_callback=on_progress,
-            additional_password_candidates=candidates,
+        capacity = service.dry_run_capacity(
+            archive, output, task_root=root, batch_max_bytes=args.batch_max_bytes, **options,
         )
-        if args.dry_run:
-            capacity = service.dry_run_capacity(
-                archive, output, batch_max_bytes=args.batch_max_bytes, **options,
-            )
-            return dict(schema_version=1, status="success", code="dry_run_capacity",
-                        files=[], source_retained=True, capacity=capacity.to_dict(),
-                        **classify_outcome(success=True).fields())
-        with tempfile.TemporaryDirectory(prefix="gam-source-") as directory:
-            snapshot = Path(directory)
-            copy_inputs(inputs, request, snapshot)
-            result = service.extract_member_subset(
-                snapshot / archive.relative_to(root), output, members,
-                use_ffprobe=args.verify_ffprobe,
-                **{**options, "task_root": snapshot},
-            )
+        return dict(schema_version=1, status="success", code="dry_run_capacity",
+                    files=[], source_retained=True, capacity=capacity.to_dict(),
+                    **classify_outcome(success=True).fields())
+
+    work = workspace / "input"
+    publish = workspace / "delivery"
+    work.mkdir()
+    stage_inputs(inputs, request, work, links)
+    staged_source = work if source.is_dir() else work / source.name
+    if members is not None:
+        service = GameArchiveService(settings=settings)
+        result = service.extract_member_subset(
+            single_archive(staged_source), publish, members, task_root=work,
+            use_ffprobe=args.verify_ffprobe, **options,
+        )
         if not result.success:
             return failure("member_extraction_failed", failure_types=[result.status.value],
                            outcome=classify_outcome(code=result.error_reason_code))
-        with (output / ".gam-owned").open("x", encoding="utf-8") as marker:
-            marker.write("v1\n")
         verification = result.wrapped_media_verification
-        files = {str(path) for path in output.rglob("*") if path.is_file()
-                 and path != output / ".gam-owned"}
+        if verification is not None:
+            verification = replace(verification, target_dir=str(output))
+        files = {str(path) for path in publish.rglob("*") if path.is_file()}
         return verified_delivery(files, [verification] if verification is not None else None)
 
-    try:
-        output.mkdir(parents=True, mode=0o700)
-    except FileExistsError as error:
-        raise MachineError("output_exists_review_required") from error
-    (output / ".gam-owned").write_text("v1\n", encoding="utf-8")
-    work = output / "input"
-    work.mkdir()
-    copy_inputs(inputs, request, work)
-
-    service = PreserveService(
-        settings=settings, history_storage=HistoryStorage(output / "history.json"),
-        log_directory=output / "logs",
+    service = WorkspaceService(
+        settings=settings, history_storage=HistoryStorage(publish / "history.json"),
+        log_directory=publish / "logs",
     )
     report = service.execute_task(
-        work if source.is_dir() else work / source.name,
+        staged_source,
         process_all_inputs=True,
         content_selection_callback=lambda units: list(range(len(units))),
-        progress_jsonl_callback=on_progress,
-        additional_password_candidates=candidates,
         use_ffprobe=args.verify_ffprobe,
+        **options,
     )
     if report.failed_count or report.success_count < 1 or report.delivery_status != "DELIVERED":
         codes = sorted({detail.error_type for detail in report.failure_details})
@@ -340,13 +420,33 @@ def execute(source, inputs, request, output, args, settings, members, on_progres
                        outcome=classify_outcome(code=report.error_reason_code))
 
     files = set()
+    (publish / "input").mkdir()
     for value in report.output_paths:
-        root = delivery_path(value, output)
-        for path in [root] if root.is_file() else root.rglob("*"):
-            path = delivery_path(path, output)
+        root = delivery_path(value, work)
+        staged = publish / "input" / root.relative_to(work)
+        for path in (root,) if root.is_file() else root.rglob("*"):
+            path = delivery_path(path, work)
             if path.is_file():
-                files.add(str(path))
-    return verified_delivery(files, getattr(report, "wrapped_media_verification", None))
+                files.add(str(staged / path.relative_to(root)))
+        root.rename(staged)
+    verification = getattr(report, "wrapped_media_verification", None)
+    if verification is not None:
+        verification = [
+            replace(item, target_dir=str(output / "input" / Path(item.target_dir).relative_to(work)))
+            for item in verification
+        ]
+    return verified_delivery(files, verification)
+
+
+def single_archive(source):
+    if source.is_file():
+        return source
+    from scanner.archive_finder import ArchiveFinder, ArchiveScanMode
+
+    archives = ArchiveFinder().find(source, scan_mode=ArchiveScanMode.INITIAL_SCAN)
+    if len(archives) != 1:
+        raise MachineError("single_archive_required")
+    return archives[0].file_path
 
 
 def verified_delivery(files, verification):
@@ -372,9 +472,14 @@ def run(args):
         progress = progress_path.open("x", encoding="utf-8")
 
     with progress as stream:
+        last_percent = 0
+
         def on_progress(event):
+            nonlocal last_percent
             # Service completion precedes manifest verification and result persistence.
             if event["event"] != "finished":
+                if 0 <= event["percent"] < 100:
+                    last_percent = event["percent"]
                 write_event(stream, event)
 
         try:
@@ -383,13 +488,14 @@ def run(args):
             )
         except (Exception, KeyboardInterrupt) as error:
             data = exception_failure(error)
-        if stream is not None and args.progress_jsonl != "-":
-            write_event(stream, terminal_event(data))
+        if stream is not None:
+            write_event(stream, terminal_event(data, last_percent))
         return data
 
 
 def run_request(args, source, output, result, inputs, on_progress):
     from application.app_service import _redact
+    from password.scoring import PasswordScorer
     from password.session_store import SessionPasswordStore
     from task.models import Task
     from task.task_analyzer import TaskAnalyzer
@@ -397,6 +503,11 @@ def run_request(args, source, output, result, inputs, on_progress):
     result_exists = result is not None and os.path.lexists(result)
     if result_exists and not result.is_file():
         raise MachineError("result_exists_review_required")
+    candidates, password_file = cli_password_candidates(args)
+    if password_file is not None:
+        inputs = [path for path in inputs if not path.samefile(password_file)]
+        if not inputs or (not source.is_dir() and source not in inputs):
+            raise MachineError("empty_input")
     settings = machine_settings(args, output)
     members = None
     if args.members_file:
@@ -410,13 +521,14 @@ def run_request(args, source, output, result, inputs, on_progress):
 
     root = source if source.is_dir() else source.parent
     analyzer = TaskAnalyzer(settings=settings)
-    candidates = []
     if settings.auto_empty_folder_passwords:
-        candidates = (analyzer.analyze(Task(task_path=source)).password_candidates
-                      if source.is_dir() else analyzer.explicit_sibling_passwords(source))
-    secrets = {*settings.stego_passwords, *(candidate.password for candidate in candidates)}
-    if settings.auto_try_password:
-        secrets.update(SessionPasswordStore(defer_load=True).passwords())
+        candidates.extend(analyzer.analyze(Task(task_path=source)).password_candidates
+                          if source.is_dir() else analyzer.explicit_sibling_passwords(source))
+    saved = SessionPasswordStore(defer_load=True).candidates(include_saved=settings.auto_try_password)
+    stego = [PasswordCandidate(value, PasswordSource.STEGO) for value in settings.stego_passwords]
+    initial_candidates = PasswordScorer().sort_candidates([*candidates, *saved, *stego])
+    register_candidates(initial_candidates)
+    secrets = {candidate.password for candidate in initial_candidates}
     request_paths_to_publish = [str(source), str(output), *(path.relative_to(root).as_posix() for path in inputs)]
     if _redact(request_paths_to_publish, secrets) != request_paths_to_publish:
         raise MachineError("sensitive_request_path")
@@ -443,25 +555,45 @@ def run_request(args, source, output, result, inputs, on_progress):
             raise MachineError("result_exists_review_required")
         return recover(result, request, output, inputs)
 
-    try:
-        with open(os.devnull, "w") as sink, \
-                contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
-            data = execute(
-                source, inputs, request, output, args, settings, members, on_progress, candidates,
-            )
-        if data["status"] == "success" and not args.dry_run:
-            if _redact(data["files"], secrets) != data["files"]:
-                raise MachineError("sensitive_delivery_path")
-            data["manifest"] = manifest_for(data["files"], output)
-    except (Exception, KeyboardInterrupt) as error:
-        data = exception_failure(error)
-    data["request"] = request
-    try:
-        if result is not None:
-            write_new_result(result, data)
-    except FileExistsError as error:
-        raise MachineError("result_exists_review_required") from error
-    return data
+    with contextlib.ExitStack() as rollback:
+        try:
+            with open(os.devnull, "w") as sink, \
+                    contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
+                arguments = (source, inputs, request, output, args, settings, members, on_progress, candidates)
+                if args.dry_run:
+                    data = execute(*arguments)
+                else:
+                    if os.path.lexists(output):
+                        raise MachineError("output_exists_review_required")
+                    with extraction_workspace(output) as (workspace, links):
+                        data = execute(*arguments, workspace=workspace, links=links)
+                        if any(digest(path) != expected for path, expected in links.items()):
+                            raise MachineError("input_changed")
+                        if data["status"] == "success":
+                            publish = workspace / "delivery"
+                            manifest = manifest_for(data["files"], publish)
+                            for entry in manifest:
+                                entry["path"] = str(output / Path(entry["path"]).relative_to(publish))
+                            data["files"] = [entry["path"] for entry in manifest]
+                            if _redact(data["files"], secrets) != data["files"]:
+                                raise MachineError("sensitive_delivery_path")
+                            data["manifest"] = manifest
+                            with (publish / ".gam-owned").open("x", encoding="utf-8") as marker:
+                                marker.write("v1\n")
+                            publish_delivery(publish, output, rollback)
+        except (Exception, KeyboardInterrupt) as error:
+            rollback.close()
+            data = exception_failure(error)
+        stats = active_password_stats.get()
+        data["password_stats"] = stats.counts() if stats is not None else PasswordStats().counts()
+        data["request"] = request
+        try:
+            if result is not None:
+                write_new_result(result, data)
+        except FileExistsError as error:
+            raise MachineError("result_exists_review_required") from error
+        rollback.pop_all()
+        return data
 
 
 def main(argv=None):
@@ -469,7 +601,12 @@ def main(argv=None):
         def error(self, _message):
             raise MachineError("invalid_request")
 
-    parser = MachineArgumentParser(description=__doc__)
+    parser = MachineArgumentParser(
+        description=__doc__, allow_abbrev=False,
+        epilog=("Ordinary archives try file passwords first, then environment passwords, then "
+                "automatic candidates. Exact duplicates are tried once per archive. "
+                "STEGO authentication prioritizes STEGO passwords."),
+    )
     parser.add_argument("--input", required=True)
     parser.add_argument("--output", required=True)
     parser.add_argument("--result", help="New result JSON (optional with --dry-run)")
@@ -485,6 +622,12 @@ def main(argv=None):
                         default=None, help="Use empty directory names as password candidates")
     parser.add_argument("--stego-password", action="append", default=[], metavar="PASSWORD",
                         help="Repeatable. GAM_STEGO_PASSWORDS accepts a JSON string array or one password per line.")
+    parser.add_argument("--password-file", metavar="PATH",
+                        help="Read UTF-8 passwords (optional BOM), one per LF/CRLF line. "
+                             "Empty lines are skipped and spaces are preserved.")
+    parser.add_argument("--password-env", metavar="ENV_VAR",
+                        help="Read passwords from this environment variable. Only LF/CRLF separate passwords. "
+                             "Supply the variable name here.")
     try:
         args = parser.parse_args(argv)
         if (not args.dry_run and not args.result or args.dry_run and args.members_file
@@ -494,18 +637,22 @@ def main(argv=None):
             parser.error("Invalid argument combination")
     except MachineError as error:
         outcome = classify_outcome(code=str(error))
-        print(json.dumps(failure(str(error), outcome=outcome)))
+        print(json.dumps(failure(str(error), outcome=outcome, password_stats=PasswordStats().counts())))
         return outcome.exit_code
     previous_umask = os.umask(0o077) if os.name != "nt" else None
+    stats = PasswordStats()
+    token = active_password_stats.set(stats)
     try:
         data = run(args)
     except (Exception, KeyboardInterrupt) as error:
         data = exception_failure(error)
+        if args.progress_jsonl == "-":
+            write_event(sys.stderr, terminal_event(data))
     finally:
+        active_password_stats.reset(token)
         if previous_umask is not None:
             os.umask(previous_umask)
-    if args.progress_jsonl == "-":
-        write_event(sys.stderr, terminal_event(data))
+    data.setdefault("password_stats", stats.counts())
     print(json.dumps(data))
     return classify_outcome(
         success=data["status"] == "success", code=data["error_reason_code"],

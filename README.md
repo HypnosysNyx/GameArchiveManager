@@ -70,6 +70,17 @@ Create an empty folder beside the archive (or inside an outer archive) and name 
 
 If automatic attempts fail, you can enter a password manually (masked by default with a Show/Hide toggle). Passwords are never written to logs, reports, or history. Verified passwords can optionally be saved in the local OS-encrypted library (Windows DPAPI / Linux Secret Service).
 
+For noninteractive RAR, 7z, or ZIP extraction, pass `--password-file <path>` or `--password-env <variable-name>`.
+
+```bash
+python main.py --input archive.7z --output extracted --result result.json --password-env GAM_ARCHIVE_PASSWORDS --progress-jsonl -
+```
+
+- Use one password per LF or CRLF line. Password files accept UTF-8 with or without a BOM. Empty lines are skipped and spaces and punctuation are preserved. Pass only the path or variable name on the command line.
+- File candidates precede environment candidates, followed by automatic sources such as the saved local library (if enabled) and empty folders. Exact duplicates are tried once per archive. `--no-auto-empty-folder-passwords` disables folder candidates independently. STEGO authentication gives `--stego-password` and `GAM_STEGO_PASSWORDS` priority at its outer layer.
+- `password_stats` reports distinct candidates for the request, actual password trials, and both counts for each source. Trying the same password against two archives, or against the STEGO layer and its inner archive, counts as two trials. JSONL ends with `COMPLETED` / `completed` or `FAILED` / `failed`.
+- The machine CLI stages inputs and intermediate files privately and publishes verified content to a new output directory. An existing output directory triggers a conflict and is preserved.
+
 ## Running from source
 
 Python 3.10+ is required. CLI runs with standard library only; install `PySide6` for the modern Fluent GUI:
@@ -142,6 +153,8 @@ For more details, see [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md), [`docs/CONFIGU
 - **命令行**：运行 `GameArchiveManager-CLI.exe` 或 `python main.py`，拖入路径回车确认。
 - **空文件夹密码**：在压缩包同级（或外层包内）放一个以密码命名的空文件夹，程序会自动识别并尝试；密码绝不写入日志、报告或历史记录。
 - **输出位置**：直接输出在任务目录下（排除外包装后的真实目录名，同名自动 `_2`/`_3` 不覆盖），源文件永不修改。
+
+非交互解压 RAR、7z 和 ZIP 时，给 `--password-file <路径>` 传文件路径，或给 `--password-env <变量名>` 传环境变量名。两者均按 LF 或 CRLF 一行一个密码，跳过空行，保留空格和标点。文件支持 UTF-8 BOM。普通归档依次尝试文件、环境变量和自动候选，同一归档内精确去重。`--no-auto-empty-folder-passwords` 独立控制空文件夹来源，STEGO 外层优先尝试自己的候选。结果 JSON 的 `password_stats` 记录去重后的候选数、实际尝试数与各来源计数。JSONL 成功终帧为 `COMPLETED` / `completed`，失败为 `FAILED` / `failed`。机器接口在独立暂存区解压，只向新输出目录发布已校验文件。已有输出目录会原样保留并返回冲突。
 
 ## 从源码运行
 

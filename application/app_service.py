@@ -4,6 +4,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, fields, is_dataclass, replace
 from datetime import datetime, timezone
 from enum import Enum
+from itertools import chain
 import errno
 import inspect
 import json
@@ -47,8 +48,9 @@ from history.storage import HistoryStorage
 from logging_system.logger import GameLogger
 from organizer.output_organizer import OutputOrganizer
 from organizer.models import ExtractionOutputSource
-from password.models import PasswordCandidate
+from password.models import PasswordCandidate, PasswordSource
 from password.session_store import SessionPasswordStore
+from password.statistics import register_candidates, trial_passwords, unique_candidates
 from pipeline.models import PipelineProgress
 from report.models import BatchTaskReport, FailureDetail, TaskReport
 from report.task_report import ReportGenerator
@@ -133,14 +135,26 @@ def _progress_sink(path, callback, secrets: set[str]):
         else nullcontext(None)
     )
     with output as stream:
+        last_percent = 0
+
         def emit(event, stage, percent, archive, message, outcome=None):
+            nonlocal last_percent
             if stream is None and callback is None:
                 return
+            if event != "finished" and 0 <= percent < 100:
+                last_percent = percent
+            status = {}
+            if event == "finished":
+                succeeded = outcome.exit_code == 0
+                status["status"] = "completed" if succeeded else "failed"
+                if not succeeded:
+                    stage, percent = "FAILED", last_percent
             payload = {
                 "ts": datetime.now(timezone.utc).isoformat(),
                 "event": event, "stage": stage, "percent": percent,
                 "archive": _redact(str(archive), secrets) if archive is not None else None,
                 "message": _redact(message, secrets),
+                **status,
             }
             if outcome is not None:
                 payload.update(outcome.fields())
@@ -534,25 +548,27 @@ class GameArchiveService:
     def _archive_passwords(
         self, archive: Path, password: str | None,
         additional_candidates: list[PasswordCandidate] | None,
-    ) -> tuple[list[str], set[str]]:
-        configured = stego_password_candidates(self.settings.stego_passwords)
+    ) -> tuple[list[PasswordCandidate], list[PasswordCandidate], set[str]]:
+        stego = [
+            PasswordCandidate(value, PasswordSource.STEGO)
+            for value in stego_password_candidates(self.settings.stego_passwords)
+        ]
         saved = self.session_password_store.candidates(
             include_saved=self.settings.auto_try_password
         )
         folders = TaskAnalyzer(settings=self.settings).explicit_sibling_passwords(archive)
-        if additional_candidates and self.settings.auto_empty_folder_passwords:
-            folders.extend(additional_candidates)
-        candidates = list(dict.fromkeys(
-            [*configured, *(entry.password for entry in [*saved, *folders] if entry.password)]
-        ))
-        secrets = set(candidates)
+        additional = [
+            entry for entry in additional_candidates or ()
+            if self.settings.auto_empty_folder_passwords or entry.source is not PasswordSource.FOLDER_NAME
+        ]
+        explicit = []
         if password is not None:
-            secrets.add(password)
-            candidates = [entry for entry in candidates if entry != password]
-        attempts = candidates[:self.settings.max_password_attempts]
-        if password is not None:
-            attempts.insert(0, password)
-        return attempts, secrets
+            explicit.append(PasswordCandidate(password, PasswordSource.USER_INPUT))
+        ordinary = unique_candidates([*explicit, *additional, *stego, *saved, *folders])
+        restoration = unique_candidates([*explicit, *stego, *additional, *saved, *folders])
+        register_candidates(ordinary)
+        limit = self.settings.max_password_attempts + len(explicit)
+        return ordinary[:limit], restoration[:limit], {entry.password for entry in ordinary}
 
     def _seven_zip_path(self) -> Path:
         tool = self.tool_manager.get_tool_status(ToolName.SEVEN_ZIP)
@@ -572,17 +588,16 @@ class GameArchiveService:
             raise ValueError("batch_max_bytes must be a positive integer")
         archive = Path(archive_path).expanduser().resolve(strict=True)
         root = Path(task_root) if task_root is not None else archive.parent
-        passwords, secrets = self._archive_passwords(archive, password, additional_password_candidates)
+        passwords, restoration, secrets = self._archive_passwords(archive, password, additional_password_candidates)
         with _progress_sink(progress_jsonl_path, progress_jsonl_callback, secrets) as emit:
             emit("started", "INSPECTION", 0, archive, "Capacity inspection started")
             try:
                 seven_zip = self._seven_zip_path()
-                with prepared_archive(archive, root, passwords) as entry:
+                with prepared_archive(archive, root, trial_passwords(restoration)) as entry:
                     info = ArchiveAnalyzer().analyze(entry, scan_embedded=False)
                     if info.missing_volume_files:
                         raise OutcomeError("Missing split volume", classify_outcome(code="missing_volume"))
-                    candidates = iter([None, *passwords])
-                    for candidate in candidates:
+                    for candidate in chain((None,), trial_passwords(passwords)):
                         try:
                             report = inspect_dry_run_capacity(
                                 entry, target_dir, batch_max_bytes=batch_max_bytes,
@@ -624,13 +639,13 @@ class GameArchiveService:
         members = list(dict.fromkeys(members))
         if not members or any(not isinstance(member, str) for member in members):
             raise ValueError("Provide one or more member paths")
-        passwords, secrets = self._archive_passwords(archive, password, additional_password_candidates)
+        passwords, restoration, secrets = self._archive_passwords(archive, password, additional_password_candidates)
         verify = (self.settings.verify_no_wrapped_media
                   if verify_no_wrapped_media is None else verify_no_wrapped_media)
         with _progress_sink(progress_jsonl_path, progress_jsonl_callback, secrets) as emit:
             emit("started", "INSPECTION", 0, archive, "Member inspection started")
             try:
-                with prepared_archive(archive, root, passwords) as entry:
+                with prepared_archive(archive, root, trial_passwords(restoration)) as entry:
                     result = self._extract_selected(
                         entry, target, members, passwords, cancelled, emit, archive,
                     )
@@ -667,7 +682,7 @@ class GameArchiveService:
                 message="\n".join(input_check.reasons),
             ))
         dispatcher = ExtractorDispatcher(tool_manager=self.tool_manager, settings=self.settings)
-        candidates = iter([None, *passwords])
+        candidates = chain((None,), trial_passwords(passwords))
         last_result = ExtractionResult(
             success=False, status=ExtractionStatus.PASSWORD_REQUIRED,
             message="Archive listing requires a valid password",
@@ -733,7 +748,7 @@ class GameArchiveService:
         plan = ExecutionStrategy(settings=self.settings).create_plan(archive_info, content)
         target.parent.mkdir(parents=True, exist_ok=True)
         output_check = ExtractionSafetyChecker(self.settings)
-        for attempt_password in (candidate, *candidates):
+        for attempt_password in chain((candidate,), candidates):
             with tempfile.TemporaryDirectory(dir=target.parent, prefix=".gam-members-") as temporary:
                 output = Path(temporary) / "extracted"
                 result = dispatcher.extract(

@@ -6,6 +6,7 @@ from config.settings import Settings
 from extractor.extractor_models import ExtractionResult, ExtractionStatus
 from password.models import PasswordCandidate
 from password.scoring import PasswordScorer
+from password.statistics import record_attempt, unique_candidates
 from recovery.models import PasswordAttemptPlan
 
 
@@ -36,7 +37,7 @@ class PasswordRecoveryEngine:
             raise ValueError("max_attempts 不能小于 0")
 
         # 评分器返回新列表，不删除或修改 Password Manager 的原始候选。
-        ordered_candidates = PasswordScorer().sort_candidates(password_candidates)
+        ordered_candidates = unique_candidates(PasswordScorer().sort_candidates(password_candidates))
         allowed_attempts = len(ordered_candidates)
         allowed_attempts = min(max_attempts, allowed_attempts)
 
@@ -59,4 +60,5 @@ class PasswordRecoveryEngine:
 
         candidate = self.plan.password_candidates[self.plan.current_index]
         self.plan.current_index += 1
+        record_attempt(candidate)
         return candidate.password

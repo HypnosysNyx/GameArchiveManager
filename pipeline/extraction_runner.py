@@ -19,6 +19,8 @@ from extractor.dispatcher import (
     stego_password_candidates,
 )
 from password.models import PasswordCandidate, PasswordSource
+from password.scoring import PasswordScorer
+from password.statistics import register_candidates, trial_passwords, unique_candidates
 from pipeline.extraction_pipeline import ExtractionPipeline
 from pipeline.models import (
     ArchiveExecutionRecord,
@@ -102,19 +104,19 @@ class ExtractionPipelineRunner:
         )
         candidates = password_candidates.copy() if password_candidates else []
         scope = active_archive_scope.get()
-        if self.settings.auto_empty_folder_passwords:
-            if scope is not None:
-                candidates.extend(scope.additional_candidates)
-        else:
+        if scope is not None:
+            candidates = [*scope.additional_candidates, *candidates]
+        if not self.settings.auto_empty_folder_passwords:
             candidates = [
                 candidate for candidate in candidates
                 if candidate.source is not PasswordSource.FOLDER_NAME
             ]
-        stego_passwords = stego_password_candidates(self.settings.stego_passwords)
-        candidates.extend(
-            PasswordCandidate(password=password, source=PasswordSource.USER_INPUT)
-            for password in stego_passwords
-        )
+        stego_candidates = [
+            PasswordCandidate(password=password, source=PasswordSource.STEGO)
+            for password in stego_password_candidates(self.settings.stego_passwords)
+        ]
+        candidates.extend(stego_candidates)
+        register_candidates(PasswordScorer().sort_candidates(candidates))
         if scope is not None:
             scope.remember(candidates)
         platform_content_root = Path(initial_archive).expanduser().resolve().parent
@@ -181,7 +183,7 @@ class ExtractionPipelineRunner:
                 )
                 coordinator_result = self._process_prepared_archive(
                     item.archive_path, root, known_volumes, process_arguments,
-                    stego_passwords, max_password_attempts,
+                    stego_candidates, max_password_attempts,
                     excluded_directories if item.depth == 0 else None,
                 )
             except (OSError, ValueError) as error:
@@ -285,6 +287,7 @@ class ExtractionPipelineRunner:
                 )
                 if new_folder_candidates:
                     candidates.extend(new_folder_candidates)
+                    register_candidates(new_folder_candidates)
                     if scope is not None:
                         scope.remember(new_folder_candidates)
                     pipeline.steps.append(
@@ -347,13 +350,13 @@ class ExtractionPipelineRunner:
 
     def _process_prepared_archive(
         self, original: Path, root: Path, known_volumes: list[Path] | None,
-        arguments: dict, stego_passwords: list[str], max_attempts: int,
+        arguments: dict, stego_candidates: list[PasswordCandidate], max_attempts: int,
         excluded_directories: set[Path] | None,
     ) -> CoordinatorResult:
         candidates = arguments["password_candidates"]
-        restoration_passwords = list(dict.fromkeys([
-            *stego_passwords, *(candidate.password for candidate in candidates if candidate.password),
-        ]))[:max_attempts]
+        restoration_passwords = trial_passwords(
+            unique_candidates([*stego_candidates, *candidates])[:max_attempts],
+        )
         scope = active_archive_scope.get()
         progress = scope.tool_progress if scope is not None else None
         token = native_archive_progress.set(

@@ -14,6 +14,10 @@ class PasswordSource(str, Enum):
     HISTORY = "HISTORY"
     TEXT_FILE = "TEXT_FILE"
     SESSION_MEMORY = "SESSION_MEMORY"
+    SAVED = "SAVED"
+    CLI_FILE = "CLI_FILE"
+    CLI_ENV = "CLI_ENV"
+    STEGO = "STEGO"
 
 
 class PlatformHint(str, Enum):

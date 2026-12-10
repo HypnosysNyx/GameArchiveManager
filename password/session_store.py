@@ -298,7 +298,7 @@ class SessionPasswordStore:
         return session_candidates + [
             PasswordCandidate(
                 password=password,
-                source=PasswordSource.USER_INPUT,
+                source=PasswordSource.SAVED,
                 priority=1,
             )
             for password in (self.passwords() if include_saved else [])

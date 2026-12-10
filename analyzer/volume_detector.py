@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PureWindowsPath
 
 from analyzer.stego_detector import PNG_SIGNATURE, detect_stego_container
+from cleanup.staging import link_input, remove_owned_tree
 
 
 @dataclass
@@ -366,7 +367,8 @@ class VolumeStagingArea:
     def __exit__(self, exc_type, exc_value, traceback) -> None:
         self.cleanup()
 
-    def stage(self, volume_set: VolumeSet, *, restored_first: str | Path | None = None) -> Path:
+    def stage(self, volume_set: VolumeSet, *, restored_first: str | Path | None = None,
+              resolve_entry: bool = False) -> Path:
         """Place complete .001–.00N beside one another and return the .001 path."""
         if self._closed:
             raise RuntimeError("Volume staging area is closed")
@@ -401,9 +403,18 @@ class VolumeStagingArea:
                 if source == target:
                     # Restoration may already have placed the first volume here.
                     continue
-                try:
-                    os.symlink(source, target)
-                except (OSError, NotImplementedError):
+                # An analyzer that resolves the entry needs a hard link or
+                # copy for that file so it keeps the normalized siblings.
+                if index != 1 or not resolve_entry:
+                    try:
+                        os.symlink(source, target)
+                    except (OSError, NotImplementedError):
+                        pass
+                    else:
+                        created.append(target)
+                        continue
+                attributes = getattr(source.stat(), "st_file_attributes", 0)
+                if not link_input(source, target, attributes):
                     with source.open("rb") as src, target.open("xb") as dst:
                         created.append(target)
                         shutil.copyfileobj(src, dst)
@@ -417,9 +428,5 @@ class VolumeStagingArea:
 
     def cleanup(self) -> None:
         if not self._closed:
-            try:
-                shutil.rmtree(self.path)
-            except FileNotFoundError:
-                if self.path.exists():
-                    raise
+            remove_owned_tree(self.path)
             self._closed = True

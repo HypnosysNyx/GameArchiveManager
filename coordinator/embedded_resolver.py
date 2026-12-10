@@ -14,6 +14,7 @@ from execution.output_paths import OutputPathGenerator
 from extractor.embedded_work import EmbeddedWork, EmbeddedIncomplete
 from extractor.embedded_validator import EmbeddedValidator
 from extractor.extractor_models import ExtractionResult, ExtractionStageDiagnostic, ExtractionStatus as Status
+from password.statistics import record_attempt, unique_candidates
 from recovery.manual import ManualPasswordAction, ManualPasswordRequest
 
 
@@ -22,7 +23,7 @@ class EmbeddedResolver:
                  steps, cancelled):
         self.owner = coordinator
         self.plan = plan
-        self.passwords = passwords
+        self.passwords = unique_candidates(passwords)
         self.max_attempts = max_attempts
         self.callback = callback
         self.store = store
@@ -119,9 +120,8 @@ class EmbeddedResolver:
                     break
                 if self.automatic >= self.max_attempts:
                     break
-                if not password.password:
-                    continue
                 self.automatic += 1
+                record_attempt(password)
                 result = self._try(plan, password.password)
                 self.steps.append(f"密码尝试 {self.automatic}: {result.status.value}")
                 if result.status is Status.SUCCESS:

@@ -14,7 +14,7 @@ class PasswordScorer:
         score = 0
 
         # 来源规则。
-        if candidate.source is PasswordSource.USER_INPUT:
+        if candidate.source in {PasswordSource.USER_INPUT, PasswordSource.SAVED, PasswordSource.STEGO}:
             score += 100
         elif candidate.source is PasswordSource.SESSION_MEMORY:
             score += 90
@@ -47,4 +47,8 @@ class PasswordScorer:
         self, candidates: list[PasswordCandidate]
     ) -> list[PasswordCandidate]:
         """返回按评分从高到低排列的新列表。"""
-        return sorted(candidates, key=self.score, reverse=True)
+        explicit_order = {PasswordSource.CLI_FILE: 0, PasswordSource.CLI_ENV: 1}
+        return sorted(candidates, key=lambda candidate: (
+            explicit_order.get(candidate.source, 2),
+            0 if candidate.source in explicit_order else -self.score(candidate),
+        ))

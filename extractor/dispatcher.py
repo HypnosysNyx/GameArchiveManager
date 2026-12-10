@@ -5,7 +5,6 @@ from contextvars import ContextVar
 import json
 import os
 from pathlib import Path
-import shutil
 from typing import Callable, Iterable, Protocol
 
 from analyzer.stego_detector import detect_stego_container, restore_stego_volume
@@ -119,20 +118,9 @@ def prepared_archive(
                 raise IncompleteStagedArchive([
                     archive_path.parent / missing.name for missing in volume_set.missing_files
                 ])
-            first = area.stage(volume_set, restored_first=restored.restored_path)
+            first = area.stage(volume_set, restored_first=restored.restored_path, resolve_entry=True)
         else:
-            first = area.stage(volume_set)
-
-        # The analyzer and 7-Zip adapter resolve their entry paths. Keep the
-        # first file at its normalized path so resolution preserves its siblings.
-        if first.is_symlink():
-            source = first.resolve(strict=True)
-            first.unlink()
-            try:
-                os.link(source, first)
-            except OSError:
-                with source.open("rb") as volume, first.open("xb") as staged:
-                    shutil.copyfileobj(volume, staged)
+            first = area.stage(volume_set, resolve_entry=True)
         yield first
 
 
