@@ -1,7 +1,7 @@
 """Machine CLI regressions against native 7-Zip and isolated workspaces."""
 
 import base64
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from io import StringIO
 import errno
 import hashlib
@@ -19,6 +19,7 @@ from zipfile import ZipFile
 
 import pan_machine
 from application.app_service import GameArchiveService
+from organizer.models import ExtractionOutputSource
 from organizer.output_organizer import OutputOrganizer
 from password.models import PasswordCandidate, PasswordSource
 from tests.test_v04_battle_hardening_e2e import seal
@@ -286,28 +287,28 @@ class MachinePasswordAndCleanupTests(unittest.TestCase):
         self.assertEqual(ENCRYPTED_RAR, archive.read_bytes())
         self.assertFalse(work.exists())
 
-    def test_result_publication_conflict_rolls_back_owned_output(self):
+    def test_review_late_result_conflict_preserves_public_directory_and_foreign_file(self):
         archive = self.make_archive("demo.7z")
-        collision = self.root / "collision.json"
-        stdout, stderr = StringIO(), StringIO()
-        publish_result = pan_machine.write_new_result
+        result = self.root / "collision.json"
+        output = self.root / "collision"
+        foreign = output / "foreign.txt"
+        publish_sidecar = pan_machine.publish_sidecar
 
-        def compete(path, data):
-            self.assertTrue((self.root / "collision" / ".gam-owned").is_file())
-            path.write_bytes(b"another process's result")
-            publish_result(path, data)
+        def compete(temporary, path, previous):
+            if path == result:
+                self.assertTrue((output / ".gam-owned").is_file())
+                foreign.write_bytes(b"written by another process")
+                path.write_bytes(b"another process's result")
+            publish_sidecar(temporary, path, previous)
 
-        with (
-            patch.dict(os.environ, self.env, clear=True),
-            patch("pan_machine.write_new_result", side_effect=compete),
-            redirect_stdout(stdout), redirect_stderr(stderr),
-        ):
-            rc = pan_machine.main(self.command(archive, "collision"))
+        with patch("pan_machine.publish_sidecar", side_effect=compete):
+            rc, data, events = self.in_process(self.command(archive, "collision"))
         self.assertEqual(10, rc)
-        self.assertEqual("result_exists_review_required", json.loads(stdout.getvalue())["code"])
-        self.assertEqual("FAILED", json.loads(stderr.getvalue().splitlines()[-1])["stage"])
-        self.assertFalse((self.root / "collision").exists())
-        self.assertEqual(b"another process's result", collision.read_bytes())
+        self.assertEqual("result_exists_review_required", data["code"])
+        self.assertEqual("FAILED", events[-1]["stage"])
+        self.assertEqual(b"written by another process", foreign.read_bytes())
+        self.assertEqual(PAYLOAD, (output / "demo" / "payload.txt").read_bytes())
+        self.assertEqual(b"another process's result", result.read_bytes())
         self.assertFalse(list(self.root.glob(".gam-work-*")))
 
     def test_stego_and_saved_and_folder_sources_share_counts_without_exposing_passwords(self):
@@ -539,3 +540,257 @@ class MachinePasswordAndCleanupTests(unittest.TestCase):
         self.assertEqual("keep result", result.read_text(encoding="utf-8"))
         self.assertEqual(original, archive.read_bytes())
         self.assertEqual(original, link.read_bytes())
+
+    def in_process(self, flags, env=None):
+        stdout, stderr = StringIO(), StringIO()
+        with (
+            patch.dict(os.environ, self.env if env is None else env, clear=True),
+            redirect_stdout(stdout), redirect_stderr(stderr),
+        ):
+            rc = pan_machine.main(flags)
+        return rc, json.loads(stdout.getvalue()), [json.loads(line) for line in stderr.getvalue().splitlines()]
+
+    def test_review_destination_appearing_after_check_is_never_replaced(self):
+        if sys.platform != "linux" and os.name != "nt":
+            self.skipTest("Exclusive directory rename is exercised on Linux and Windows")
+        publish = self.root / "publish"
+        publish.mkdir()
+        (publish / "marker").touch()
+        output = self.root / "late-output"
+        lexists = os.path.lexists
+
+        def appear(path):
+            if Path(path) == output and not lexists(path):
+                output.mkdir()
+                return False
+            return lexists(path)
+
+        with ExitStack() as rollback, patch("pan_machine.os.path.lexists", side_effect=appear):
+            with self.assertRaisesRegex(pan_machine.MachineError, "output_exists_review_required"):
+                pan_machine.publish_delivery(publish, output, rollback)
+        self.assertEqual([], list(output.iterdir()))
+        self.assertTrue((publish / "marker").is_file())
+
+    def test_review_dry_run_refuses_a_secret_in_the_raw_member_list(self):
+        secret = "synthetic-confidential-member"
+        archive = self.source / "capacity.zip"
+        with ZipFile(archive, "w") as bundle:
+            bundle.writestr(f"prefix-{secret}-suffix.txt", PAYLOAD)
+        self.cli(archive, "sensitive", "--dry-run", "--password-env", VARIABLE, expected=20,
+                 env=dict(self.env, **{VARIABLE: secret}), persist=False, secrets=(secret,))
+
+    def test_review_full_result_screening_runs_before_any_delivery_is_published(self):
+        archive = self.make_archive("ordinary.7z")
+        secret = "synthetic-hidden-finding"
+        execute = pan_machine.execute
+
+        def inject_finding(*args, **kwargs):
+            data = execute(*args, **kwargs)
+            data["wrapped_media_verification"] = [{"findings": [{"path": f"prefix-{secret}.mp4"}]}]
+            return data
+
+        with patch("pan_machine.execute", side_effect=inject_finding):
+            rc, data, events = self.in_process(
+                self.command(archive, "hidden-finding", "--password-env", VARIABLE),
+                env=dict(self.env, **{VARIABLE: secret}),
+            )
+        self.assertEqual(20, rc)
+        self.assertEqual("sensitive_result", data["code"])
+        self.assertEqual("FAILED", events[-1]["stage"])
+        self.assertFalse(secret in json.dumps([data, events]), "Credential escaped")
+        self.assertFalse((self.root / "hidden-finding.json").exists())
+        self.assertFalse((self.root / "hidden-finding").exists())
+
+    def test_review_recovery_refuses_secret_in_saved_paths_and_extra_fields(self):
+        archive = self.make_archive("demo.7z")
+        secret = "synthetic-hidden-recovery"
+        for label, location in (("path", "manifest"), ("hidden", "extra"), ("key", "key")):
+            with self.subTest(location=location):
+                data = self.cli(archive, label)
+                if location == "manifest":
+                    old = Path(data["files"][0])
+                    new = old.with_name(f"{secret}-member.txt")
+                    old.rename(new)
+                    data["files"][0] = str(new)
+                    data["manifest"][0]["path"] = str(new)
+                elif location == "key":
+                    data["extra"] = [{secret: "value"}]
+                else:
+                    data["extra"] = {"nested": [f"prefix-{secret}-suffix"]}
+                result = self.root / f"{label}.json"
+                result.write_text(json.dumps(data), encoding="utf-8")
+                old_bytes = result.read_bytes()
+                process = subprocess.run(
+                    [sys.executable, "-B", str(ROOT / "main.py"),
+                     *self.command(archive, label, "--password-env", VARIABLE)],
+                    cwd=self.root, env=dict(self.env, **{VARIABLE: secret}),
+                    capture_output=True, text=True, timeout=40,
+                )
+                self.assertFalse(secret in process.stdout + process.stderr, "Credential escaped")
+                self.assertEqual(20, process.returncode)
+                self.assertEqual("sensitive_result", json.loads(process.stdout)["code"])
+                self.assertEqual(old_bytes, result.read_bytes())
+
+    def test_review_precommit_fsync_failure_never_exposes_output(self):
+        archive = self.make_archive("demo.7z")
+        output = self.root / "uncommitted"
+        during_sync = []
+
+        def fail_before_commit(fd):
+            during_sync.append(output.exists())
+            raise OSError(errno.EIO, "injected precommit fsync failure")
+
+        # Keep 7-Zip and the service's own history fsync outside this injection.
+        real_execute = pan_machine.execute
+        with ExitStack() as stack:
+            def arm_after_extraction(*args, **kwargs):
+                data = real_execute(*args, **kwargs)
+                stack.enter_context(patch("pan_machine.os.fsync", side_effect=fail_before_commit))
+                return data
+
+            stack.enter_context(patch("pan_machine.execute", side_effect=arm_after_extraction))
+            rc, data, _ = self.in_process(self.command(archive, "uncommitted"))
+        self.assertEqual([False], during_sync)
+        self.assertEqual(10, rc)
+        self.assertEqual("io_error", data["error_reason_code"])
+        self.assertFalse(output.exists())
+        self.assertFalse((self.root / "uncommitted.json").exists())
+
+    @unittest.skipUnless(os.name == "posix", "Directory fsync is performed on POSIX")
+    def test_review_postcommit_directory_fsync_failure_does_not_erase_delivery(self):
+        archive = self.make_archive("demo.7z")
+        result = self.root / "committed.json"
+        calls = []
+        fsync = os.fsync
+
+        def fail_after_commit(fd):
+            if result.is_file() and stat.S_ISDIR(os.fstat(fd).st_mode):
+                calls.append(True)
+                raise OSError(errno.EIO, "injected directory fsync failure")
+            fsync(fd)
+
+        with patch("pan_machine.os.fsync", side_effect=fail_after_commit):
+            rc, data, _ = self.in_process(self.command(archive, "committed"))
+        self.assertEqual([True], calls)
+        self.assertEqual(0, rc)
+        self.assertEqual("success", data["status"])
+        full = json.loads(result.read_text(encoding="utf-8"))
+        self.assertEqual(PAYLOAD, Path(full["files"][0]).read_bytes())
+
+    def test_review_broken_terminal_stream_does_not_reverse_success_or_retry_write(self):
+        archive = self.make_archive("demo.7z")
+        attempts = []
+        write_event = pan_machine.write_event
+
+        def broken(stream, event):
+            if event["event"] == "finished":
+                attempts.append(event["status"])
+                raise BrokenPipeError(errno.EPIPE, "injected terminal frame failure")
+            write_event(stream, event)
+
+        with patch("pan_machine.write_event", side_effect=broken):
+            rc, data, events = self.in_process(self.command(archive, "broken-progress"))
+        self.assertEqual(["completed"], attempts)
+        self.assertEqual(0, rc)
+        self.assertEqual("success", data["status"])
+        self.assertFalse(any(event["event"] == "finished" for event in events))
+        full = json.loads((self.root / "broken-progress.json").read_text(encoding="utf-8"))
+        self.assertEqual(PAYLOAD, Path(full["files"][0]).read_bytes())
+
+    def test_review_external_process_environment_is_sanitized_and_restored(self):
+        archive = self.make_archive("inner.7z", ENV_PASSWORD)
+        stego = "synthetic separate transport credential"
+        cover = self.source / "covered.png"
+        cover.write_bytes(seal("inside.7z", archive.read_bytes(), password=stego))
+        env = dict(self.env, **{VARIABLE: ENV_PASSWORD, "GAM_STEGO_PASSWORDS": stego})
+        names = [VARIABLE, "GAM_STEGO_PASSWORDS"]
+        observed = []
+        restored = []
+        popen = subprocess.Popen
+
+        def observe(command, *args, **kwargs):
+            if Path(command[0]).name.casefold() == Path(self.seven_zip).name.casefold():
+                with popen([sys.executable, "-B", "-c",
+                            "import os,sys;print(sum(k in os.environ for k in sys.argv[1:]))",
+                            *names], stdout=subprocess.PIPE, env=kwargs.get("env")) as probe:
+                    observed.append(probe.communicate(timeout=15)[0])
+            return popen(command, *args, **kwargs)
+
+        with patch("subprocess.Popen", side_effect=observe):
+            stdout, stderr = StringIO(), StringIO()
+            with patch.dict(os.environ, env, clear=True), redirect_stdout(stdout), redirect_stderr(stderr):
+                rc = pan_machine.main(self.command(cover, "isolated", "--password-env", VARIABLE))
+                restored.extend(os.environ.get(name) == env[name] for name in names)
+        self.assertEqual(0, rc)
+        self.assertTrue(observed)
+        self.assertTrue(all(value.strip() == b"0" for value in observed), "Child inherited credential keys")
+        self.assertEqual([True, True], restored)
+        full = json.loads((self.root / "isolated.json").read_text(encoding="utf-8"))
+        self.assertEqual(PAYLOAD, Path(full["files"][0]).read_bytes())
+
+    def test_review_locked_workspace_does_not_replace_password_exhaustion(self):
+        archive = self.make_archive("locked.7z", ENV_PASSWORD)
+        env = dict(self.env, **{VARIABLE: WRONG_PASSWORD})
+        cleanup = pan_machine.remove_owned_tree
+        blocked = []
+
+        def locked(path):
+            if path.name.startswith(".gam-work-"):
+                blocked.append(path)
+                raise PermissionError(errno.EACCES, "injected workspace cleanup failure")
+            cleanup(path)
+
+        try:
+            with patch("pan_machine.remove_owned_tree", side_effect=locked):
+                rc, data, events = self.in_process(
+                    self.command(archive, "locked-work", "--password-env", VARIABLE), env=env,
+                )
+            self.assertTrue(blocked)
+            self.assertEqual(20, rc)
+            self.assertEqual("password_exhausted", data["error_reason_code"])
+            self.assertEqual("password_exhausted", events[-1]["error_reason_code"])
+            self.assertTrue(any(event["event"] == "warning" and event["stage"] == "CLEANUP"
+                                for event in events[:-1]))
+        finally:
+            for path in blocked:
+                cleanup(path)
+
+    def test_review_single_file_collision_verifies_copy_under_suffixed_directory(self):
+        source = self.source / "movie.txt"
+        source.write_bytes(PAYLOAD)
+        output = self.root / "delivery"
+        occupied = output / "movie"
+        occupied.mkdir(parents=True)
+        (occupied / "keep.txt").write_bytes(b"already present")
+        organizer = OutputOrganizer(delivery_directory=output)
+        roots, _ = organizer.resolve_and_organize(
+            self.source, [ExtractionOutputSource(source)],
+            selection_callback=lambda units: range(len(units)),
+        )
+        delivered, = roots
+        self.assertEqual(output / "movie_2", delivered.final_output_path)
+        self.assertEqual(PAYLOAD, (output / "movie_2" / "movie.txt").read_bytes())
+        self.assertEqual(b"already present", (occupied / "keep.txt").read_bytes())
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux FICLONE")
+    def test_review_staging_attempts_cow_before_hard_link(self):
+        from cleanup.staging import link_input
+
+        source = self.source / "clone-source"
+        source.write_bytes(PAYLOAD)
+        cloned = self.root / "clone"
+        fallback = self.root / "link"
+
+        def emulate_clone(destination_fd, request, source_fd):
+            self.assertEqual(0x40049409, request)
+            os.write(destination_fd, os.read(source_fd, len(PAYLOAD)))
+
+        import fcntl
+        with patch.object(fcntl, "ioctl", side_effect=emulate_clone) as clone:
+            self.assertTrue(link_input(source, cloned, 0))
+        self.assertEqual(1, clone.call_count)
+        self.assertFalse(source.samefile(cloned))
+        self.assertEqual(PAYLOAD, cloned.read_bytes())
+        with patch.object(fcntl, "ioctl", side_effect=OSError(errno.EOPNOTSUPP, "unsupported")):
+            self.assertTrue(link_input(source, fallback, 0))
+        self.assertTrue(source.samefile(fallback))

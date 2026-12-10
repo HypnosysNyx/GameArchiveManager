@@ -34,6 +34,9 @@ class PasswordStats:
         self.add((candidate,))
         self._attempts[self._sources[candidate.password]] += 1
 
+    def known_passwords(self) -> set[str]:
+        return set(self._sources)
+
     def counts(self) -> dict:
         candidates = Counter(self._sources.values())
         return {

@@ -2,9 +2,12 @@
 
 import argparse
 import contextlib
+import ctypes
+import errno
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import sys
@@ -12,6 +15,7 @@ import tempfile
 import warnings
 from dataclasses import replace
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 
 from application.error_classification import classify_outcome
@@ -23,6 +27,28 @@ from security.path_resolution import resolve_path
 
 class MachineError(Exception):
     """A failure with a public machine-readable code."""
+
+
+class SensitiveResult(MachineError):
+    """A candidate appears in a result that must stay private."""
+
+
+def require_secret_free(data, secrets):
+    if not secrets:
+        return
+    matcher = re.compile("|".join(re.escape(secret) for secret in sorted(secrets, key=len, reverse=True)))
+
+    def contains_secret(item):
+        if isinstance(item, str):
+            return matcher.search(item) is not None
+        if isinstance(item, dict):
+            return any(contains_secret(key) or contains_secret(value) for key, value in item.items())
+        if isinstance(item, (list, tuple)):
+            return any(contains_secret(value) for value in item)
+        return False
+
+    if contains_secret(data):
+        raise SensitiveResult("sensitive_result")
 
 
 def failure(code, *, outcome=None, **details):
@@ -176,24 +202,28 @@ def protect_sidecar(path, protected, code):
     return info
 
 
-def replace_sidecar(temporary, path, previous):
+def check_sidecar_identity(path, previous):
+    if previous is None:
+        if os.path.lexists(path):
+            raise FileExistsError(path)
+        return
     current = sidecar_stat(path, "output_conflict")
     if (current is None or not os.path.samestat(previous, current)
             or previous.st_mtime_ns != current.st_mtime_ns or previous.st_size != current.st_size):
         raise MachineError("output_conflict")
-    os.replace(temporary, path)
 
 
 def publish_sidecar(temporary, path, previous):
     if previous is not None:
-        replace_sidecar(temporary, path, previous)
+        check_sidecar_identity(path, previous)
+        os.replace(temporary, path)
     elif os.name == "nt":
         os.rename(temporary, path)
     else:
         os.link(temporary, path)
 
 
-def write_result(path, data, previous):
+def write_result(path, data, previous, *, before_publish=None):
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(dir=path.parent, prefix=".gam-")
     temporary = Path(name)
@@ -202,16 +232,22 @@ def write_result(path, data, previous):
             json.dump(data, stream, separators=(",", ":"))
             stream.flush()
             os.fsync(stream.fileno())
+        if before_publish is not None:
+            check_sidecar_identity(path, previous)
+            before_publish()
         publish_sidecar(temporary, path, previous)
     finally:
-        temporary.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            temporary.unlink(missing_ok=True)
 
+    # Once the result is visible, a directory sync failure cannot reverse it.
     if os.name != "nt" and hasattr(os, "O_DIRECTORY"):
-        directory_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(directory_fd)
-        finally:
-            os.close(directory_fd)
+        with contextlib.suppress(OSError):
+            directory_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
 
 
 @contextlib.contextmanager
@@ -226,10 +262,14 @@ def progress_stream(path, previous):
         publish_sidecar(temporary, path, previous)
     finally:
         temporary.unlink(missing_ok=True)
-    with path.open("r+", encoding="utf-8") as stream:
+    stream = path.open("r+", encoding="utf-8")
+    try:
         if not os.path.samestat(info, os.fstat(stream.fileno())):
             raise MachineError("unsafe_progress_path")
         yield stream
+    finally:
+        with contextlib.suppress(OSError):
+            stream.close()
 
 
 def delivery_path(value, output):
@@ -260,7 +300,7 @@ def manifest_for(files, output, *, fast_verify=False):
     return manifest
 
 
-def recover(result, request, output, inputs, *, fast_verify=False):
+def recover(result, request, output, inputs, *, fast_verify=False, validate_result=None):
     info = result.lstat()
     if is_link(info) or not stat.S_ISREG(info.st_mode):
         raise MachineError("result_exists_review_required")
@@ -271,6 +311,8 @@ def recover(result, request, output, inputs, *, fast_verify=False):
             saved = json.load(stream)
     except (UnicodeError, ValueError, RecursionError) as error:
         raise MachineError("result_exists_review_required") from error
+    if validate_result is not None:
+        validate_result(saved)
     if (not isinstance(saved, dict) or saved.get("schema_version") != 1
             or saved.get("request") != request or saved.get("status") != "success"
             or saved.get("code") != "verified_extraction" or saved.get("source_retained") is not True):
@@ -416,14 +458,46 @@ def existing_parent(path):
 
 
 @contextlib.contextmanager
-def extraction_workspace(output):
+def extraction_workspace(output, *, on_progress=None):
     parent = existing_parent(output)
     root = Path(tempfile.mkdtemp(prefix=".gam-work-", dir=parent))
     links = {}
     try:
         yield root, links
     finally:
-        remove_owned_tree(root)
+        # A locked scratch file cannot change the extraction outcome.
+        try:
+            remove_owned_tree(root)
+        except OSError:
+            if on_progress is not None:
+                with contextlib.suppress(OSError):
+                    on_progress({
+                        "ts": datetime.now(timezone.utc).isoformat(), "event": "warning",
+                        "stage": "CLEANUP", "percent": None, "archive": None,
+                        "message": "Private workspace cleanup incomplete",
+                    })
+
+
+def rename_delivery(publish, output):
+    if os.path.lexists(output):
+        raise FileExistsError(output)
+    if sys.platform == "linux":
+        renameat2 = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
+        if renameat2 is not None:
+            renameat2.argtypes = [
+                ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint,
+            ]
+            renameat2.restype = ctypes.c_int
+            at_fdcwd, rename_noreplace = -100, 1
+            if renameat2(at_fdcwd, os.fsencode(publish), at_fdcwd,
+                         os.fsencode(output), rename_noreplace) == 0:
+                return
+            error = ctypes.get_errno()
+            if error not in {errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP}:
+                raise OSError(error, os.strerror(error), output)
+    if os.path.lexists(output):
+        raise FileExistsError(output)
+    publish.rename(output)
 
 
 def publish_delivery(publish, output, rollback):
@@ -439,12 +513,11 @@ def publish_delivery(publish, output, rollback):
             continue
         rollback.callback(remove_empty_directory, parent)
     try:
-        output.mkdir(mode=0o700)
-    except FileExistsError as error:
-        raise MachineError("output_exists_review_required") from error
-    rollback.callback(remove_owned_tree, output)
-    for path in publish.iterdir():
-        path.rename(output / path.name)
+        rename_delivery(publish, output)
+    except OSError as error:
+        if isinstance(error, FileExistsError) or error.errno == errno.ENOTEMPTY:
+            raise MachineError("output_exists_review_required") from error
+        raise
 
 
 def remove_empty_directory(path):
@@ -455,7 +528,7 @@ def remove_empty_directory(path):
 
 
 def execute(source, inputs, request, output, args, settings, members, on_progress, candidates,
-            workspace=None, links=None):
+            workspace=None, links=None, validate_result=None):
     from application.app_service import GameArchiveService
     from history.storage import HistoryStorage
     from organizer.output_organizer import OutputOrganizer
@@ -472,6 +545,7 @@ def execute(source, inputs, request, output, args, settings, members, on_progres
         service = GameArchiveService(settings=settings)
         capacity = service.dry_run_capacity(
             archive, output, task_root=root, batch_max_bytes=args.batch_max_bytes, **options,
+            validate_report=validate_result,
         )
         return dict(schema_version=1, status="success", code="dry_run_capacity",
                     files=[], source_retained=True, capacity=capacity.to_dict(),
@@ -556,6 +630,19 @@ def verified_delivery(files, verification):
     return data
 
 
+@contextlib.contextmanager
+def hide_password_environment(password_env):
+    removed = {}
+    try:
+        for name in {password_env, "GAM_STEGO_PASSWORDS"} - {None}:
+            value = os.environ.pop(name, None)
+            if value is not None:
+                removed[name] = value
+        yield
+    finally:
+        os.environ.update(removed)
+
+
 def run(args):
     source, output, result, inputs = request_paths(args)
     supplementary = [Path(path).expanduser().resolve()
@@ -586,35 +673,39 @@ def run(args):
             nonlocal last_percent
             # Service completion precedes manifest verification and result persistence.
             if event["event"] != "finished":
-                if 0 <= event["percent"] < 100:
-                    last_percent = event["percent"]
+                percent = event["percent"]
+                if percent is not None and 0 <= percent < 100:
+                    last_percent = percent
                 write_event(stream, event)
 
         try:
-            data = run_request(
-                args, source, output, result, result_before, inputs,
-                on_progress if stream is not None else None,
-            )
+            candidates, password_file = cli_password_candidates(args)
+            settings = machine_settings(args, output)
+            with hide_password_environment(args.password_env):
+                data = run_request(
+                    args, source, output, result, result_before, inputs,
+                    on_progress if stream is not None else None, candidates, password_file, settings,
+                )
         except (Exception, KeyboardInterrupt) as error:
             data = exception_failure(error)
         if stream is not None:
-            write_event(stream, terminal_event(data, last_percent))
+            with contextlib.suppress(OSError):
+                write_event(stream, terminal_event(data, last_percent))
         return data
 
 
-def run_request(args, source, output, result, result_before, inputs, on_progress):
+def run_request(args, source, output, result, result_before, inputs, on_progress,
+                candidates, password_file, settings):
     from application.app_service import _redact
     from password.scoring import PasswordScorer
     from password.session_store import SessionPasswordStore
     from task.models import Task
     from task.task_analyzer import TaskAnalyzer
 
-    candidates, password_file = cli_password_candidates(args)
     if password_file is not None:
         inputs = [path for path in inputs if not path.samefile(password_file)]
         if not inputs or (not source.is_dir() and source not in inputs):
             raise MachineError("empty_input")
-    settings = machine_settings(args, output)
     members = None
     if args.members_file:
         selection = Path(args.members_file).read_text(encoding="utf-8-sig")
@@ -660,56 +751,70 @@ def run_request(args, source, output, result, result_before, inputs, on_progress
         options["fast_verify"] = True
     if options:
         request["options"] = options
-    if result_before is not None and not args.dry_run and os.path.lexists(output):
-        return recover(result, request, output, inputs, fast_verify=args.fast_verify)
+    stats = active_password_stats.get() or PasswordStats()
 
-    with contextlib.ExitStack() as rollback:
+    def validate_result(data):
+        require_secret_free(data, secrets | stats.known_passwords())
+
+    if result_before is not None and not args.dry_run and os.path.lexists(output):
+        data = recover(result, request, output, inputs, fast_verify=args.fast_verify,
+                       validate_result=validate_result)
+        data.setdefault("password_stats", stats.counts())
+        validate_result(data)
+        return data
+
+    with contextlib.ExitStack() as workspace_scope, contextlib.ExitStack() as parents:
+        pending_delivery = None
         try:
             with open(os.devnull, "w") as sink, \
                     contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
                 arguments = (source, inputs, request, output, args, settings, members, on_progress, candidates)
                 if args.dry_run:
-                    data = execute(*arguments)
+                    data = execute(*arguments, validate_result=validate_result)
                 else:
                     if os.path.lexists(output):
                         raise MachineError("output_exists_review_required")
-                    with extraction_workspace(output) as (workspace, links):
-                        data = execute(*arguments, workspace=workspace, links=links)
-                        if any(digest(path) != expected for path, expected in links.items()):
-                            raise MachineError("input_changed")
-                        if data["status"] == "success":
-                            publish = workspace / "delivery"
-                            manifest = manifest_for(data["files"], publish, fast_verify=args.fast_verify)
-                            for entry in manifest:
-                                entry["path"] = str(output / Path(entry["path"]).relative_to(publish))
-                            data["files"] = [entry["path"] for entry in manifest]
-                            if _redact(data["files"], secrets) != data["files"]:
-                                raise MachineError("sensitive_delivery_path")
-                            data["manifest"] = manifest
-                            remove_owned_tree(workspace / "input")
-                            with (publish / ".gam-owned").open("x", encoding="utf-8") as marker:
-                                marker.write("v1\n")
-                            publish_delivery(publish, output, rollback)
+                    workspace, links = workspace_scope.enter_context(
+                        extraction_workspace(output, on_progress=on_progress),
+                    )
+                    data = execute(*arguments, workspace=workspace, links=links)
+                    if any(digest(path) != expected for path, expected in links.items()):
+                        raise MachineError("input_changed")
+                    if data["status"] == "success":
+                        publish = workspace / "delivery"
+                        manifest = manifest_for(data["files"], publish, fast_verify=args.fast_verify)
+                        for entry in manifest:
+                            entry["path"] = str(output / Path(entry["path"]).relative_to(publish))
+                        data["files"] = [entry["path"] for entry in manifest]
+                        data["manifest"] = manifest
+                        remove_owned_tree(workspace / "input")
+                        with (publish / ".gam-owned").open("x", encoding="utf-8") as marker:
+                            marker.write("v1\n")
+                        pending_delivery = partial(publish_delivery, publish, output, parents)
+        except SensitiveResult:
+            raise
         except (Exception, KeyboardInterrupt) as error:
-            rollback.close()
             data = exception_failure(error)
-        stats = active_password_stats.get()
         data.update(delivery_totals(data.get("manifest", []), args.fast_verify))
         data["output_path"] = str(output)
         if data["status"] == "success" and not args.dry_run:
             data.setdefault("output_paths", [str(output)])
-        data["password_stats"] = stats.counts() if stats is not None else PasswordStats().counts()
+        data["password_stats"] = stats.counts()
         data["request"] = request
-        try:
-            if result is not None:
-                data["result_path"] = str(result)
-                if result_before is None:
-                    write_new_result(result, data)
-                else:
-                    write_result(result, data, result_before)
-        except FileExistsError as error:
-            raise MachineError("result_exists_review_required") from error
-        rollback.pop_all()
+        if result is not None:
+            data["result_path"] = str(result)
+        validate_result(data)
+
+        # Fully prepare the result while the directory is private. If the
+        # last result rename loses a race, preserve the complete public tree.
+        if result is not None:
+            try:
+                write_result(result, data, result_before, before_publish=pending_delivery)
+            except FileExistsError as error:
+                raise MachineError("result_exists_review_required") from error
+        elif pending_delivery is not None:
+            pending_delivery()
+        parents.pop_all()
         return data
 
 
@@ -768,7 +873,8 @@ def main(argv=None):
     except (Exception, KeyboardInterrupt) as error:
         data = exception_failure(error)
         if args.progress_jsonl == "-":
-            write_event(sys.stderr, terminal_event(data))
+            with contextlib.suppress(OSError):
+                write_event(sys.stderr, terminal_event(data))
     finally:
         active_password_stats.reset(token)
         if previous_umask is not None:

@@ -88,12 +88,12 @@ class OutputOrganizer:
         selection_callback=None,
     ) -> tuple[list[OrganizedOutputRoot], list[FinalContentCandidate]]:
         """Resolve all candidates, copy selections, and verify each copy."""
-        task_root = Path(task_path).expanduser().resolve()
+        task_root = resolve_path(Path(task_path).expanduser())
         delivery_parent = self.delivery_directory or (
             task_root.parent if task_root.is_file() else task_root
         )
         owned_set = {
-            Path(path).expanduser().resolve()
+            resolve_path(Path(path).expanduser())
             for path in (runtime_owned_paths or [])
         }
         candidates = self.resolver.resolve(outputs, runtime_owned_paths)
@@ -187,7 +187,7 @@ class OutputOrganizer:
             copy_bytes = sum(
                 self._copy_size(
                     candidate.content_root,
-                    {path.resolve() for path in candidate.excluded_owned_outputs},
+                    {resolve_path(path) for path in candidate.excluded_owned_outputs},
                 )
                 for candidate in copies
             )
@@ -256,7 +256,7 @@ class OutputOrganizer:
         self, candidate: FinalContentCandidate, destination: Path
     ) -> None:
         source = candidate.content_root
-        excluded = {path.resolve() for path in candidate.excluded_owned_outputs}
+        excluded = {resolve_path(path) for path in candidate.excluded_owned_outputs}
         self._check_copy_space(destination.parent, self._copy_size(source, excluded))
 
         if source.is_dir():
@@ -302,7 +302,7 @@ class OutputOrganizer:
     def _manifest(
         self, root: Path, excluded: set[Path]
     ) -> dict[str, tuple[int, str] | int]:
-        excluded = {path.resolve() for path in excluded}
+        excluded = {resolve_path(path) for path in excluded}
         fingerprint = self._file_fingerprint if self.verify_file_hashes else self._file_size
         if root.is_file():
             return {root.name: fingerprint(root)}

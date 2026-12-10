@@ -580,6 +580,7 @@ class GameArchiveService:
         self, archive_path, target_dir, batch_max_bytes=None, password=None, *,
         task_root=None, progress_jsonl_path=None, progress_jsonl_callback=None,
         additional_password_candidates: list[PasswordCandidate] | None = None,
+        validate_report: Callable[[dict], None] | None = None,
     ) -> DryRunCapacityReport:
         """Inspect one archive without creating the output directory or extracting it."""
         if batch_max_bytes is not None and (
@@ -613,13 +614,16 @@ class GameArchiveService:
                                 raise
                     else:
                         raise OutcomeError("No valid archive password", classify_outcome(code="password_exhausted"))
+                report = replace(report, archive_path=str(archive))
+                if validate_report is not None:
+                    validate_report(report.to_dict())
             except (Exception, KeyboardInterrupt) as error:
                 emit("finished", "INSPECTION", 100, archive, "Capacity inspection failed",
                      classify_outcome(error=error))
                 raise
             emit("finished", "INSPECTION", 100, archive, "Capacity inspection finished",
                  classify_outcome(success=True))
-            return _redact(replace(report, archive_path=str(archive)), secrets)
+            return _redact(report, secrets)
 
     def extract_member_subset(
         self, archive_path, target_dir, members, password=None, *, task_root=None,

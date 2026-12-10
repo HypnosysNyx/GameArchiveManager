@@ -64,6 +64,8 @@ _ALIASES = {
     "unsafe_input": "invalid_request",
     "unsafe_output": "invalid_request",
     "unsafe_result_path": "invalid_request",
+    "sensitive_request_path": "invalid_request",
+    "sensitive_result": "invalid_request",
     "unsafe_progress_path": "invalid_request",
     "empty_members_file": "invalid_request",
     "password_file_not_found": "invalid_request",
